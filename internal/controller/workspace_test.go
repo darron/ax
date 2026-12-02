@@ -30,6 +30,7 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeSetupCoordinator struct {
@@ -613,5 +614,61 @@ func TestWorkspaceManager_ParallelProfilesUnderSharedLock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parallel EnsureSnapshotTag failed: %v", err)
 		}
+	}
+}
+
+// This fixture was captured by executing ResolveProfileTemplate and
+// WorkspaceTagName at a5e2944378e6fe32217605c97359b08c4c04c9b1 with the
+// same image, CHOWN,FOWNER policy, empty runner image and workspace UID below.
+func TestWorkspaceCapabilityUpgradeRebuildsWithoutChangingOldTag(t *testing.T) {
+	const oldTemplate = "ax-6c4b3338c762f056"
+	const oldTagName = "ws-bbae13d29d54a567-8ac9a42b754f5ef8-r1"
+	ctx := t.Context()
+	sub := substratetest.NewServer(t)
+	oldTag := &ateapipb.Tag{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: oldTagName},
+		Status: &ateapipb.TagStatus{
+			Snapshot: &ateapipb.Snapshot{
+				DurableSnapshot: &ateapipb.SnapshotStorage{
+					State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED,
+				},
+			},
+		},
+	}
+	sub.SetTag(oldTag)
+	coord := &fakeSetupCoordinator{}
+	mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
+		SetupCoordinator: coord,
+	})
+	ws := &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "sdk-upgrade", Atespace: "default", Uid: "uid-sdk-upgrade"},
+		Spec: &v1alpha1.WorkspaceSpec{
+			Profile: &v1alpha1.Profile{Image: guestCapabilityImage},
+			Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"id"}},
+		},
+	}
+	_, templateName, template, err := controller.ResolveProfileTemplate("default", ws.Spec.Profile, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if templateName == oldTemplate || template.GetContainers()[0].GetSecurityContext() != nil {
+		t.Fatalf("upgrade reused capability-bearing template: %s %v", templateName, template)
+	}
+	tagName, err := mgr.EnsureSnapshotTag(ctx, ws, ws.Spec.Profile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tagName == oldTagName || coord.calls.Load() != 1 {
+		t.Fatalf("upgrade did not cold-build baseline snapshot: tag=%s setupCalls=%d", tagName, coord.calls.Load())
+	}
+	if _, ok := sub.Tag("default", tagName); !ok {
+		t.Fatal("new baseline snapshot tag missing")
+	}
+	if got, ok := sub.Tag("default", oldTagName); !ok || !proto.Equal(got, oldTag) || sub.DeleteTagCalls() != 0 {
+		t.Fatalf("upgrade changed or deleted old tag: tag=%v deletes=%d", got, sub.DeleteTagCalls())
+	}
+	warmTag, err := mgr.EnsureSnapshotTag(ctx, ws, ws.Spec.Profile, nil)
+	if err != nil || warmTag != tagName || coord.calls.Load() != 1 {
+		t.Fatalf("baseline warm cache failed: tag=%s setupCalls=%d err=%v", warmTag, coord.calls.Load(), err)
 	}
 }
