@@ -445,13 +445,13 @@ func TestTaskReconciler_RunnerVolumeImage(t *testing.T) {
 	}
 }
 
-func TestTaskReconciler_GuestCapabilitiesAreImageScoped(t *testing.T) {
+func TestTaskReconciler_GuestCapabilitiesRequireTrustedSDKLauncher(t *testing.T) {
 	const image = "us-docker.pkg.dev/example/agents/sandboxd@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	policy, err := controller.ParseGuestCapabilitiesPolicy(image, "CHOWN,FOWNER")
+	policy, err := controller.ParseGuestCapabilitiesPolicy(image, "CHOWN,FOWNER", trustedSDKLauncherSHA256())
 	if err != nil {
 		t.Fatal(err)
 	}
-	resume := func(t *testing.T, policy controller.GuestCapabilitiesPolicy, taskImage string) (*ateapipb.ActorTemplate, string) {
+	resume := func(t *testing.T, policy controller.GuestCapabilitiesPolicy, taskImage string, commands []string, runnerVolumeImage ...string) (*ateapipb.ActorTemplate, string) {
 		t.Helper()
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -472,11 +472,14 @@ func TestTaskReconciler_GuestCapabilitiesAreImageScoped(t *testing.T) {
 		reconciler := controller.NewTaskReconciler(client, "test-template", v1alpha1.DefaultSystemNamespace, "")
 		reconciler.WorkspaceReadyTimeout = 200 * time.Millisecond
 		reconciler.GuestCapabilities = policy
+		if len(runnerVolumeImage) != 0 {
+			reconciler.RunnerVolumeImage = runnerVolumeImage[0]
+		}
 		task := &v1alpha1.Task{
 			ApiVersion: v1alpha1.APIVersion,
 			Kind:       v1alpha1.KindTask,
 			Metadata:   &v1alpha1.ObjectMeta{Name: "capabilities", Atespace: "default"},
-			Spec: &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{
+			Spec: &v1alpha1.TaskSpec{Commands: commands, Profile: &v1alpha1.Profile{
 				Image:     taskImage,
 				Resources: &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: "2", Memory: "2Gi"}},
 			}},
@@ -491,12 +494,22 @@ func TestTaskReconciler_GuestCapabilitiesAreImageScoped(t *testing.T) {
 		return created, created.GetMetadata().GetName()
 	}
 
-	defaultTemplate, defaultName := resume(t, controller.GuestCapabilitiesPolicy{}, image)
+	defaultTemplate, defaultName := resume(t, controller.GuestCapabilitiesPolicy{}, image, trustedSDKCommands())
 	if defaultTemplate.GetContainers()[0].GetSecurityContext() != nil {
 		t.Fatalf("unset policy added guest security context: %v", defaultTemplate.GetContainers()[0].GetSecurityContext())
 	}
 
-	matched, matchedName := resume(t, policy, image)
+	ordinary, ordinaryName := resume(t, policy, image, nil)
+	if ordinary.GetContainers()[0].GetSecurityContext() != nil {
+		t.Error("ordinary task using the shared image received SDK-only guest capabilities")
+	}
+
+	_, ordinaryDefaultName := resume(t, controller.GuestCapabilitiesPolicy{}, image, nil)
+	if ordinaryName != ordinaryDefaultName {
+		t.Error("ordinary task policy changed its baseline template identity")
+	}
+
+	matched, matchedName := resume(t, policy, image, trustedSDKCommands())
 	if got := matched.GetContainers()[0].GetSecurityContext().GetCapabilities().GetAdd(); strings.Join(got, ",") != "CHOWN,FOWNER" {
 		t.Errorf("matching guest capabilities = %v, want [CHOWN FOWNER]", got)
 	}
@@ -507,9 +520,14 @@ func TestTaskReconciler_GuestCapabilitiesAreImageScoped(t *testing.T) {
 		t.Errorf("capability policy changed resource limits: %v", got)
 	}
 
+	volumeTemplate, _ := resume(t, policy, image, trustedSDKCommands(), "example/runner@sha256:"+strings.Repeat("c", 64))
+	if volumeTemplate.GetContainers()[0].GetSecurityContext() != nil {
+		t.Error("runner-volume entrypoint received SDK-only guest capabilities")
+	}
+
 	otherImage := "us-docker.pkg.dev/example/agents/other@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	otherDefault, otherDefaultName := resume(t, controller.GuestCapabilitiesPolicy{}, otherImage)
-	otherMatched, otherMatchedName := resume(t, policy, otherImage)
+	otherDefault, otherDefaultName := resume(t, controller.GuestCapabilitiesPolicy{}, otherImage, trustedSDKCommands())
+	otherMatched, otherMatchedName := resume(t, policy, otherImage, trustedSDKCommands())
 	if otherMatched.GetContainers()[0].GetSecurityContext() != nil {
 		t.Errorf("nonmatching image received guest capabilities: %v", otherMatched.GetContainers()[0].GetSecurityContext())
 	}

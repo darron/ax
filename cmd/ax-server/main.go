@@ -43,27 +43,28 @@ import (
 
 func main() {
 	var (
-		listenAddr              string
-		runnerAddr              string
-		metricsAddr             string
-		storeURL                string
-		substrateEndpoint       string
-		substrateAuthority      string
-		substrateTokenFile      string
-		substrateCAFile         string
-		substrateInsecureTLS    bool
-		substratePlaintext      bool
-		defaultTemplate         string
-		defaultTemplateAtespace string
-		workerSelector          string
-		defaultTaskImage        string
-		runnerVolumeImage       string
-		guestCapabilitiesImage  string
-		guestCapabilitiesRaw    string
-		runnerEndpoint          string
-		actorJWTIssuer          string
-		actorJWTAudience        string
-		enablePrewarm           bool
+		listenAddr                      string
+		runnerAddr                      string
+		metricsAddr                     string
+		storeURL                        string
+		substrateEndpoint               string
+		substrateAuthority              string
+		substrateTokenFile              string
+		substrateCAFile                 string
+		substrateInsecureTLS            bool
+		substratePlaintext              bool
+		defaultTemplate                 string
+		defaultTemplateAtespace         string
+		workerSelector                  string
+		defaultTaskImage                string
+		runnerVolumeImage               string
+		guestCapabilitiesImage          string
+		guestCapabilitiesRaw            string
+		guestCapabilitiesLauncherSHA256 string
+		runnerEndpoint                  string
+		actorJWTIssuer                  string
+		actorJWTAudience                string
+		enablePrewarm                   bool
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -81,8 +82,9 @@ func main() {
 	flag.StringVar(&workerSelector, "worker-selector", "", "WorkerPool label=value selector for new AX actors (empty adds no actor-level constraint)")
 	flag.StringVar(&defaultTaskImage, "default-task-image", v1alpha1.DefaultTaskImage, "Container image for tasks that do not set spec.profile.image (env: AX_DEFAULT_TASK_IMAGE)")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from; empty runs the runner baked into the task image (env: AX_RUNNER_VOLUME_IMAGE)")
-	flag.StringVar(&guestCapabilitiesImage, "guest-capabilities-image", "", "Exact digest-pinned guest image receiving AX_GUEST_CAPABILITIES (env: AX_GUEST_CAPABILITIES_IMAGE)")
+	flag.StringVar(&guestCapabilitiesImage, "guest-capabilities-image", "", "Exact digest-pinned guest image eligible for trusted-launcher AX_GUEST_CAPABILITIES (env: AX_GUEST_CAPABILITIES_IMAGE)")
 	flag.StringVar(&guestCapabilitiesRaw, "guest-capabilities", "", "Comma-separated Linux capabilities added to the matching guest container (env: AX_GUEST_CAPABILITIES)")
+	flag.StringVar(&guestCapabilitiesLauncherSHA256, "guest-capabilities-launcher-sha256", "", "SHA-256 of the trusted SDK launcher required for guest capabilities (env: AX_GUEST_CAPABILITIES_LAUNCHER_SHA256)")
 	flag.StringVar(&runnerEndpoint, "runner-endpoint", substrate.DefaultRunnerEndpoint, "In-cluster host:port of the :8081 runner service allowed in actor EgressPolicies (env: AX_RUNNER_ENDPOINT)")
 	flag.StringVar(&actorJWTIssuer, "actor-jwt-issuer", "https://idp.ate-system.svc", "Substrate OIDC issuer URL for verifying Actor JWTs on :8081 (env: AX_ACTOR_JWT_ISSUER)")
 	flag.StringVar(&actorJWTAudience, "actor-jwt-audience", substrate.DefaultRunnerAudience, "Expected OIDC audience for Actor JWTs on :8081 (env: AX_ACTOR_JWT_AUDIENCE)")
@@ -119,6 +121,9 @@ func main() {
 	if envCapabilities := os.Getenv("AX_GUEST_CAPABILITIES"); envCapabilities != "" {
 		guestCapabilitiesRaw = envCapabilities
 	}
+	if envLauncher := os.Getenv("AX_GUEST_CAPABILITIES_LAUNCHER_SHA256"); envLauncher != "" {
+		guestCapabilitiesLauncherSHA256 = envLauncher
+	}
 	if envEndpoint := os.Getenv("AX_RUNNER_ENDPOINT"); envEndpoint != "" {
 		runnerEndpoint = envEndpoint
 	}
@@ -139,7 +144,7 @@ func main() {
 		slog.Error("invalid runner volume image", "error", err)
 		os.Exit(1)
 	}
-	guestCapabilities, err := controller.ParseGuestCapabilitiesPolicy(guestCapabilitiesImage, guestCapabilitiesRaw)
+	guestCapabilities, err := controller.ParseGuestCapabilitiesPolicy(guestCapabilitiesImage, guestCapabilitiesRaw, guestCapabilitiesLauncherSHA256)
 	if err != nil {
 		slog.Error("invalid guest capability policy", "error", err)
 		os.Exit(1)
@@ -168,6 +173,7 @@ func main() {
 		"runnerVolumeImage", runnerVolumeImage,
 		"guestCapabilitiesImage", guestCapabilities.Image,
 		"guestCapabilities", guestCapabilities.Add,
+		"guestCapabilitiesLauncherSHA256", guestCapabilities.LauncherSHA256,
 	)
 
 	openCtx, openCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -225,14 +231,13 @@ func main() {
 	reconciler.RunnerVolumeImage = runnerVolumeImage
 	reconciler.GuestCapabilities = guestCapabilities
 	workspaces := controller.NewWorkspaceManager(subClient, controller.WorkspaceManagerOptions{
-		Locker:            backend,
-		Store:             backend,
-		SetupCoordinator:  setupCoordinator,
-		DefaultTaskImage:  defaultTaskImage,
-		RunnerImage:       runnerVolumeImage,
-		GuestCapabilities: guestCapabilities,
-		RunnerEndpoint:    runnerEndpoint,
-		RunnerAudience:    actorJWTAudience,
+		Locker:           backend,
+		Store:            backend,
+		SetupCoordinator: setupCoordinator,
+		DefaultTaskImage: defaultTaskImage,
+		RunnerImage:      runnerVolumeImage,
+		RunnerEndpoint:   runnerEndpoint,
+		RunnerAudience:   actorJWTAudience,
 	})
 	srv := server.NewServer(backend, reconciler, server.Options{
 		Locker:           backend,

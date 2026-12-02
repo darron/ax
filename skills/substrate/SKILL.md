@@ -55,14 +55,18 @@ All Control API traffic goes through this package. It encapsulates:
   `SuspendActorAndWaitForSnapshot`, `ResumeActor`, `DeleteActor`, `WorkerIP`,
   `ResourceLimits`.
 
-- **Image-scoped guest capabilities** — `AX_GUEST_CAPABILITIES_IMAGE` and
-  `AX_GUEST_CAPABILITIES` must be configured together. The image is an exact
-  digest reference; the comma-separated capability names use the Substrate
-  spelling without a `CAP_` prefix, and `ALL` is rejected. AX adds them only
-  to AX-managed task or workspace ActorTemplates whose resolved guest image
-  exactly matches. The capability set participates in the deterministic
-  template name; user-managed `ateTemplate` references and worker Pods are
-  unchanged. Both settings unset preserves the existing template behavior.
+- **Trusted-launcher guest capabilities** — configure
+  `AX_GUEST_CAPABILITIES_IMAGE`, `AX_GUEST_CAPABILITIES` and
+  `AX_GUEST_CAPABILITIES_LAUNCHER_SHA256` together. `GuestCapabilitiesPolicy.ForTask`
+  requires the exact digest reference plus the fixed SDK argv, matching launcher
+  hash and one lowercase token digest, with no caller env or workspace binding.
+  Runner-volume mode is also excluded; the AX CreateTask API remains operator-only.
+  Image selection alone never grants extra
+  capabilities. Only `TaskReconciler` applies this policy; generic profile and
+  workspace setup templates remain baseline. Old capability-bearing workspace
+  template names no longer match: setup reruns into a new snapshot tag without
+  deleting or repointing existing completed tags. See `docs/installation.md` for
+  the deployment and cold-cache implications.
 
 ### Where a new Control API call lives today
 

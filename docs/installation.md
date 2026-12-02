@@ -181,14 +181,35 @@ Stop if either digest check fails. Use the registry digests recorded by
 overrides it: replace private image references in any adapted examples with your
 own runner digest ([#424](https://github.com/google/ax/issues/424)).
 
-Operators can optionally set `AX_GUEST_CAPABILITIES_IMAGE` together with
-`AX_GUEST_CAPABILITIES`, a comma-separated list such as `CHOWN,FOWNER`. The image
-must be digest-pinned, and the server rejects an incomplete or malformed pair at
-startup. AX adds the capabilities only to AX-managed guest ActorTemplates whose
-resolved image exactly matches that digest. Existing user-managed
-`ateTemplate` references are not changed; host Pods, WorkerPool selection and
-requested task resources are unaffected. Leaving both settings unset preserves
-the default template behavior.
+Operators can optionally configure all three of `AX_GUEST_CAPABILITIES_IMAGE`,
+`AX_GUEST_CAPABILITIES` (for example `CHOWN,FOWNER`) and
+`AX_GUEST_CAPABILITIES_LAUNCHER_SHA256`. The image must be digest-pinned and the
+launcher hash must be 64 lowercase hexadecimal characters; an incomplete or
+malformed configuration fails startup. Upgrade the server and supply the hash
+before allowing ordinary tasks to select the SDK image.
+
+Extra capabilities require both the exact configured image and the trusted SDK
+command: `/bin/sh -c <launcher> sbx-ax-sandboxd <token-sha256>`. The launcher's
+exact bytes must match the configured hash, and the token digest must be 64
+lowercase hexadecimal characters. Selecting that image with arbitrary commands
+never grants the extra capabilities. Tasks with caller-supplied environment
+variables or a workspace binding are also excluded: both can execute code before
+the trusted launcher drops UID. The SDK gateway supplies neither. Runner-volume mode also keeps baseline
+capabilities because it replaces the template command with a separate runner.
+AX CreateTask must remain on the operator-only network path: launcher matching
+is not caller authentication, and the guest debug service retains its existing
+runner execution behavior. The added capabilities apply to the entire SDK
+guest container, including its existing debug/exec processes; they are not
+limited to the daemon process and do not change host Pod privileges. Generic profiles and workspace setup actors
+always retain baseline capabilities; user-managed `ateTemplate` references and
+host Pods are unchanged. Leaving all three settings unset keeps baseline behavior.
+
+Workspaces previously prewarmed with image-selected extra capabilities get a
+new baseline template name and therefore a new snapshot tag. The first use
+reruns workspace setup and builds a fresh snapshot; setup must be compatible
+with baseline capabilities. Existing completed tags are neither deleted nor
+repointed by this upgrade and remain subject to the normal workspace UID-scoped
+cleanup. Budget for the cold setup before admitting new work.
 
 ## 3. Render and deploy the control plane
 

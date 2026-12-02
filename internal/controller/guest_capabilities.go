@@ -15,37 +15,46 @@
 package controller
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
 
+	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/go-containerregistry/pkg/name"
 )
 
 var capabilityName = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+var sha256Hex = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
-// GuestCapabilitiesPolicy scopes an added capability set to one exact,
-// digest-pinned guest image.
+// GuestCapabilitiesPolicy adds capabilities only to the operator-pinned SDK
+// launcher on one exact guest image. Image selection alone never grants them.
 type GuestCapabilitiesPolicy struct {
-	Image string
-	Add   []string
+	Image          string
+	Add            []string
+	LauncherSHA256 string
 }
 
-// ParseGuestCapabilitiesPolicy reads the optional image/capability pair used
-// by AX server deployments. Empty inputs leave guest templates unchanged.
-func ParseGuestCapabilitiesPolicy(image, capabilities string) (GuestCapabilitiesPolicy, error) {
+// ParseGuestCapabilitiesPolicy reads the operator-owned image, capabilities
+// and trusted launcher digest. An incomplete policy fails closed at startup.
+func ParseGuestCapabilitiesPolicy(image, capabilities, launcherSHA256 string) (GuestCapabilitiesPolicy, error) {
 	image = strings.TrimSpace(image)
 	capabilities = strings.TrimSpace(capabilities)
-	if image == "" && capabilities == "" {
+	launcherSHA256 = strings.TrimSpace(launcherSHA256)
+	if image == "" && capabilities == "" && launcherSHA256 == "" {
 		return GuestCapabilitiesPolicy{}, nil
 	}
-	if image == "" || capabilities == "" {
-		return GuestCapabilitiesPolicy{}, fmt.Errorf("AX_GUEST_CAPABILITIES_IMAGE and AX_GUEST_CAPABILITIES must both be set")
+	if image == "" || capabilities == "" || launcherSHA256 == "" {
+		return GuestCapabilitiesPolicy{}, fmt.Errorf("AX_GUEST_CAPABILITIES_IMAGE, AX_GUEST_CAPABILITIES and AX_GUEST_CAPABILITIES_LAUNCHER_SHA256 must all be set")
 	}
 	if _, err := name.NewDigest(image); err != nil {
 		return GuestCapabilitiesPolicy{}, fmt.Errorf("AX_GUEST_CAPABILITIES_IMAGE must be pinned by digest: %w", err)
+	}
+	if !sha256Hex.MatchString(launcherSHA256) {
+		return GuestCapabilitiesPolicy{}, fmt.Errorf("AX_GUEST_CAPABILITIES_LAUNCHER_SHA256 must be 64 lowercase hexadecimal characters")
 	}
 
 	parts := strings.Split(capabilities, ",")
@@ -63,12 +72,29 @@ func ParseGuestCapabilitiesPolicy(image, capabilities string) (GuestCapabilities
 		add = append(add, capability)
 	}
 	sort.Strings(add)
-	return GuestCapabilitiesPolicy{Image: image, Add: add}, nil
+	return GuestCapabilitiesPolicy{Image: image, Add: add, LauncherSHA256: launcherSHA256}, nil
 }
 
-// ForImage returns the configured capabilities only for an exact image match.
-func (p GuestCapabilitiesPolicy) ForImage(image string) []string {
-	if p.Image == "" || p.Image != image {
+// ForTask requires both the exact image and the fixed SDK argv contract. The
+// only varying argument is the per-task token digest; no caller command or
+// additional argument can receive the SDK capability set. Caller environment
+// and workspace bindings are also excluded. Workspace profiles
+// have no such launch command and never use this policy.
+func (p GuestCapabilitiesPolicy) ForTask(image string, spec *v1alpha1.TaskSpec) []string {
+	// Task env can alter shell/loader behavior before the launcher drops UID;
+	// workspace setup can execute arbitrary commands before the task command.
+	if spec == nil || len(spec.GetEnv()) != 0 || spec.GetWorkspace() != nil {
+		return nil
+	}
+	commands := spec.GetCommands()
+	if p.Image == "" || p.Image != image || p.LauncherSHA256 == "" || len(commands) != 5 {
+		return nil
+	}
+	if commands[0] != "/bin/sh" || commands[1] != "-c" || commands[3] != "sbx-ax-sandboxd" || !sha256Hex.MatchString(commands[4]) {
+		return nil
+	}
+	sum := sha256.Sum256([]byte(commands[2]))
+	if hex.EncodeToString(sum[:]) != p.LauncherSHA256 {
 		return nil
 	}
 	return slices.Clone(p.Add)

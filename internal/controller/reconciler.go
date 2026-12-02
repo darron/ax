@@ -76,7 +76,7 @@ type TaskReconciler struct {
 	// Empty keeps running the runner baked into the task image.
 	RunnerVolumeImage string
 
-	// GuestCapabilities applies only to the exact digest-pinned guest image
+	// GuestCapabilities requires the exact image and trusted SDK launch command
 	// configured by the server operator. It never changes host Pod privileges.
 	GuestCapabilities GuestCapabilitiesPolicy
 }
@@ -285,7 +285,10 @@ func (r *TaskReconciler) ensureTaskTemplate(
 
 	if image != "" || len(extraEnv) > 0 {
 		slog.Info("ensuring custom ActorTemplate for task", "image", image)
-		capabilitiesAdd := r.GuestCapabilities.ForImage(image)
+		var capabilitiesAdd []string
+		if r.RunnerVolumeImage == "" {
+			capabilitiesAdd = r.GuestCapabilities.ForTask(image, task.GetSpec())
+		}
 		customTemplateName := taskTemplateName(task.Metadata.Name, image, r.RunnerVolumeImage, extraEnv, capabilitiesAdd)
 
 		// spec.profile.resources rides along in AX_TASK_YAML / AX_WORKSPACE_YAML, so a

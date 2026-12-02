@@ -79,10 +79,9 @@ func NewServer(s store.Store, reconciler *controller.TaskReconciler, opts ...Opt
 	workspaces := opt.WorkspaceManager
 	if workspaces == nil {
 		workspaces = controller.NewWorkspaceManager(reconciler.Client(), controller.WorkspaceManagerOptions{
-			Locker:            locker,
-			Store:             s,
-			DefaultTaskImage:  reconciler.DefaultTaskImage(),
-			GuestCapabilities: reconciler.GuestCapabilities,
+			Locker:           locker,
+			Store:            s,
+			DefaultTaskImage: reconciler.DefaultTaskImage(),
 		})
 	}
 

@@ -15,109 +15,118 @@
 package controller_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/pkg/apis/v1alpha1"
-	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 )
 
 const guestCapabilityImage = "us-docker.pkg.dev/example/agents/sandboxd@sha256:" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const trustedSDKLauncher = "exec /usr/local/bin/sandboxd --auth-token-sha256=\"$1\""
+
+func trustedSDKLauncherSHA256() string {
+	sum := sha256.Sum256([]byte(trustedSDKLauncher))
+	return hex.EncodeToString(sum[:])
+}
+
+func trustedSDKCommands() []string {
+	return []string{"/bin/sh", "-c", trustedSDKLauncher, "sbx-ax-sandboxd", strings.Repeat("b", 64)}
+}
 
 func TestParseGuestCapabilitiesPolicy(t *testing.T) {
-	t.Run("unset keeps defaults", func(t *testing.T) {
-		policy, err := controller.ParseGuestCapabilitiesPolicy("", "")
-		if err != nil || policy.Image != "" || len(policy.Add) != 0 {
-			t.Fatalf("ParseGuestCapabilitiesPolicy(empty) = %+v, %v; want empty policy", policy, err)
-		}
-	})
-
+	policy, err := controller.ParseGuestCapabilitiesPolicy("", "", "")
+	if err != nil || policy.Image != "" || len(policy.Add) != 0 {
+		t.Fatalf("empty policy = %+v, %v", policy, err)
+	}
 	for _, tc := range []struct {
-		name, image, capabilities string
+		name, image, capabilities, launcher string
 	}{
-		{name: "missing capabilities", image: guestCapabilityImage},
-		{name: "missing image", capabilities: "CHOWN"},
-		{name: "unpinned image", image: "example/sandboxd:latest", capabilities: "CHOWN"},
-		{name: "empty capability", image: guestCapabilityImage, capabilities: "CHOWN,,FOWNER"},
-		{name: "invalid capability spelling", image: guestCapabilityImage, capabilities: "chown"},
-		{name: "all capabilities alias", image: guestCapabilityImage, capabilities: "ALL"},
-		{name: "kernel capability prefix", image: guestCapabilityImage, capabilities: "CAP_CHOWN"},
-		{name: "duplicate capability", image: guestCapabilityImage, capabilities: "CHOWN,CHOWN"},
+		{name: "missing launcher", image: guestCapabilityImage, capabilities: "CHOWN"},
+		{name: "missing capabilities", image: guestCapabilityImage, launcher: trustedSDKLauncherSHA256()},
+		{name: "missing image", capabilities: "CHOWN", launcher: trustedSDKLauncherSHA256()},
+		{name: "unpinned image", image: "example/sandboxd:latest", capabilities: "CHOWN", launcher: trustedSDKLauncherSHA256()},
+		{name: "invalid launcher", image: guestCapabilityImage, capabilities: "CHOWN", launcher: "not-a-sha256"},
+		{name: "uppercase launcher", image: guestCapabilityImage, capabilities: "CHOWN", launcher: strings.Repeat("A", 64)},
+		{name: "empty capability", image: guestCapabilityImage, capabilities: "CHOWN,,FOWNER", launcher: trustedSDKLauncherSHA256()},
+		{name: "invalid capability", image: guestCapabilityImage, capabilities: "chown", launcher: trustedSDKLauncherSHA256()},
+		{name: "all capabilities", image: guestCapabilityImage, capabilities: "ALL", launcher: trustedSDKLauncherSHA256()},
+		{name: "kernel prefix", image: guestCapabilityImage, capabilities: "CAP_CHOWN", launcher: trustedSDKLauncherSHA256()},
+		{name: "duplicate", image: guestCapabilityImage, capabilities: "CHOWN,CHOWN", launcher: trustedSDKLauncherSHA256()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := controller.ParseGuestCapabilitiesPolicy(tc.image, tc.capabilities); err == nil {
-				t.Fatal("ParseGuestCapabilitiesPolicy() succeeded; want error")
+			if _, err := controller.ParseGuestCapabilitiesPolicy(tc.image, tc.capabilities, tc.launcher); err == nil {
+				t.Fatal("incomplete or malformed policy accepted")
 			}
 		})
 	}
-
-	policy, err := controller.ParseGuestCapabilitiesPolicy(guestCapabilityImage, " FOWNER,CHOWN ")
-	if err != nil {
-		t.Fatalf("ParseGuestCapabilitiesPolicy(valid pair): %v", err)
-	}
-	if got, want := strings.Join(policy.Add, ","), "CHOWN,FOWNER"; got != want {
-		t.Errorf("capabilities = %q, want canonical order %q", got, want)
+	policy, err = controller.ParseGuestCapabilitiesPolicy(guestCapabilityImage, " FOWNER,CHOWN ", trustedSDKLauncherSHA256())
+	if err != nil || strings.Join(policy.Add, ",") != "CHOWN,FOWNER" {
+		t.Fatalf("valid policy = %+v, %v", policy, err)
 	}
 }
 
-func TestResolveProfileTemplate_GuestCapabilitiesAreImageScoped(t *testing.T) {
-	profileFor := func(image string) *v1alpha1.Profile {
-		return &v1alpha1.Profile{
-			Image:     image,
-			Resources: &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: "2", Memory: "2Gi"}},
-		}
-	}
-	policy, err := controller.ParseGuestCapabilitiesPolicy(guestCapabilityImage, "CHOWN,DAC_OVERRIDE,FOWNER,FSETID,SETGID,SETUID")
+func TestGuestCapabilitiesRequireBothImageAndTrustedSDKCommand(t *testing.T) {
+	policy, err := controller.ParseGuestCapabilitiesPolicy(guestCapabilityImage, "CHOWN,FOWNER", trustedSDKLauncherSHA256())
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	_, defaultName, defaultTemplate, err := controller.ResolveProfileTemplate("default", profileFor(guestCapabilityImage), "", "")
-	if err != nil {
-		t.Fatal(err)
+	if got := policy.ForTask(guestCapabilityImage, &v1alpha1.TaskSpec{Commands: trustedSDKCommands()}); strings.Join(got, ",") != "CHOWN,FOWNER" {
+		t.Fatalf("trusted SDK command denied: %v", got)
 	}
-	if defaultTemplate.GetContainers()[0].GetSecurityContext() != nil {
-		t.Fatalf("default template has guest security context %v", defaultTemplate.GetContainers()[0].GetSecurityContext())
-	}
-
-	_, matchedName, matchedTemplate, err := controller.ResolveProfileTemplate("default", profileFor(guestCapabilityImage), "", "", policy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if matchedName == defaultName {
-		t.Errorf("matching capability policy kept template name %q", matchedName)
-	}
-	if got, want := matchedTemplate.GetContainers()[0].GetSecurityContext().GetCapabilities().GetAdd(), policy.Add; len(got) != len(want) {
-		t.Fatalf("guest capabilities = %v, want %v", got, want)
-	} else {
-		for i := range want {
-			if got[i] != want[i] {
-				t.Fatalf("guest capabilities = %v, want %v", got, want)
+	for _, tc := range []struct {
+		name, image string
+		commands    []string
+	}{
+		{name: "ordinary shared image", image: guestCapabilityImage},
+		{name: "caller command", image: guestCapabilityImage, commands: []string{"/bin/sh", "-c", "id"}},
+		{name: "image alias", image: strings.Replace(guestCapabilityImage, "sandboxd@", "sandboxd:alias@", 1), commands: trustedSDKCommands()},
+		{name: "other image", image: strings.Replace(guestCapabilityImage, "/sandboxd@", "/other@", 1), commands: trustedSDKCommands()},
+		{name: "extra argument", image: guestCapabilityImage, commands: append(trustedSDKCommands(), "caller-input")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := policy.ForTask(tc.image, &v1alpha1.TaskSpec{Commands: tc.commands}); len(got) != 0 {
+				t.Fatalf("untrusted task received SDK capabilities: %v", got)
 			}
+		})
+	}
+	for i, replacement := range []string{"/bin/bash", "-lc", trustedSDKLauncher + "; id", "caller-argv0", "not-a-token-digest"} {
+		commands := trustedSDKCommands()
+		commands[i] = replacement
+		if got := policy.ForTask(guestCapabilityImage, &v1alpha1.TaskSpec{Commands: commands}); len(got) != 0 {
+			t.Fatalf("altered argv[%d] received SDK capabilities: %v", i, got)
 		}
 	}
-	wantResources := &ateapipb.ResourceRequirements{Limits: &ateapipb.Resources{CpuMillicores: 2000, MemoryBytes: 2 << 30}}
-	if got := matchedTemplate.GetResources(); got.GetLimits().GetCpuMillicores() != wantResources.GetLimits().GetCpuMillicores() || got.GetLimits().GetMemoryBytes() != wantResources.GetLimits().GetMemoryBytes() {
-		t.Errorf("capability policy changed template resources: got %v, want %v", got, wantResources)
-	}
+}
 
-	otherImage := strings.TrimSuffix(guestCapabilityImage, strings.Repeat("a", 64)) + strings.Repeat("b", 64)
-	_, otherDefaultName, otherDefaultTemplate, err := controller.ResolveProfileTemplate("default", profileFor(otherImage), "", "")
+func TestWorkspaceProfileNeverReceivesSDKCapabilities(t *testing.T) {
+	_, _, template, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{Image: guestCapabilityImage}, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, otherPolicyName, otherPolicyTemplate, err := controller.ResolveProfileTemplate("default", profileFor(otherImage), "", "", policy)
+	if got := template.GetContainers()[0].GetSecurityContext(); got != nil {
+		t.Fatalf("image selection gave a generic/workspace profile SDK capabilities: %v", got)
+	}
+}
+
+func TestSDKCapabilitiesRejectCallerEnvironmentAndWorkspace(t *testing.T) {
+	policy, err := controller.ParseGuestCapabilitiesPolicy(guestCapabilityImage, "CHOWN,FOWNER", trustedSDKLauncherSHA256())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if otherPolicyName != otherDefaultName {
-		t.Errorf("nonmatching image changed template name from %q to %q", otherDefaultName, otherPolicyName)
+	for _, env := range []string{"PATH", "LD_PRELOAD", "BASH_ENV", "AX_TASK_YAML", "AX_WORKSPACE_YAML", "SAFE_NAME"} {
+		spec := &v1alpha1.TaskSpec{
+			Commands: trustedSDKCommands(),
+			Env:      []*v1alpha1.EnvVar{{Name: env, Value: "/workspace/caller"}},
+		}
+		if got := policy.ForTask(guestCapabilityImage, spec); len(got) != 0 {
+			t.Fatalf("caller env %s received SDK capabilities: %v", env, got)
+		}
 	}
-	if otherPolicyTemplate.GetContainers()[0].GetSecurityContext() != nil {
-		t.Errorf("nonmatching image received guest capabilities: %v", otherPolicyTemplate.GetContainers()[0].GetSecurityContext())
-	}
-	if otherDefaultTemplate.GetContainers()[0].GetSecurityContext() != nil {
-		t.Errorf("default nonmatching template has guest security context %v", otherDefaultTemplate.GetContainers()[0].GetSecurityContext())
+	spec := &v1alpha1.TaskSpec{Commands: trustedSDKCommands(), Workspace: &v1alpha1.WorkspaceRef{}}
+	if got := policy.ForTask(guestCapabilityImage, spec); len(got) != 0 {
+		t.Fatalf("workspace-bound task received SDK capabilities: %v", got)
 	}
 }
