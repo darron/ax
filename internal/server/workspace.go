@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 const workspaceStatusUpdateTimeout = 10 * time.Second
@@ -34,10 +35,7 @@ func (s *Server) GetWorkspace(ctx context.Context, req *v1alpha1.GetWorkspaceReq
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
+	atespace := atespaceOrDefault(req.Atespace)
 	ws, err := s.store.GetWorkspace(ctx, atespace, req.Name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -48,47 +46,33 @@ func (s *Server) GetWorkspace(ctx context.Context, req *v1alpha1.GetWorkspaceReq
 	return ws, nil
 }
 
-const (
-	defaultListLimit  int64 = 50
-	defaultListOffset int64 = 0
-)
-
 func (s *Server) ListWorkspaces(ctx context.Context, req *v1alpha1.ListWorkspacesRequest) (*v1alpha1.ListWorkspacesResponse, error) {
-	atespace := ""
-	limit := defaultListLimit
-	offset := defaultListOffset
-	if req != nil {
-		atespace = req.Atespace
-		if req.Limit > 0 {
-			limit = req.Limit
-		}
-		if req.Offset >= 0 {
-			offset = req.Offset
-		}
+	if errs := apivalidation.ValidateListWorkspacesRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
 	}
-	workspaces, err := s.store.ListWorkspaces(ctx, atespace, limit, offset)
+	atespace := req.GetAtespace()
+	offset, size, err := pageStart(atespace, req.GetPageSize(), req.GetPageToken())
+	if err != nil {
+		return nil, err
+	}
+	// One workspace more than the page shows whether another page follows.
+	workspaces, err := s.store.ListWorkspaces(ctx, atespace, size+1, offset)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing workspaces: %v", err)
 	}
-	return &v1alpha1.ListWorkspacesResponse{Workspaces: workspaces}, nil
+	workspaces, next := pageOf(workspaces, atespace, offset, size)
+	return &v1alpha1.ListWorkspacesResponse{Workspaces: workspaces, NextPageToken: next}, nil
 }
 
 func (s *Server) CreateWorkspace(ctx context.Context, req *v1alpha1.CreateWorkspaceRequest) (*v1alpha1.Workspace, error) {
-	if req == nil || req.Workspace == nil {
+	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "workspace required")
 	}
-	if err := apivalidation.ValidateWorkspace(req.Workspace); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+	// Validate the request, including the object within it.
+	if errs := apivalidation.ValidateCreateWorkspaceRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
 	}
-	// TODO: Remove prewarmEnabled (and firstUnimplementedWorkspaceField) once
-	// SetupCoordinator is wired in cmd/ax-server/main.go.
 	prewarmEnabled := s.workspaces.PrewarmEnabled()
-	// Workspaces are immutable, so until the pull-based runner SetupCoordinator
-	// is connected to drive setup actors, reject profile and setup.gateway
-	// rather than saving fields that nothing enforces yet.
-	if field := firstUnimplementedWorkspaceField(req.Workspace.GetSpec()); !prewarmEnabled && field != "" {
-		return nil, status.Errorf(codes.Unimplemented, "%s is not supported yet", field)
-	}
 
 	ws := req.Workspace
 	ws.Status = nil
@@ -168,7 +152,7 @@ func (s *Server) prepareWorkspace(ctx context.Context, ws *v1alpha1.Workspace, s
 	ws.Status = st
 
 	// Use an independent context for persisting status so a canceled or timed-out
-	// client RPC still records the Preparing/condition state in the store.
+	// client RPC still records the status in the store.
 	statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workspaceStatusUpdateTimeout)
 	defer cancel()
 	if err := s.store.UpdateWorkspaceStatus(statusCtx, atespace, wsName, st); err != nil {
@@ -187,14 +171,11 @@ func (s *Server) prepareWorkspace(ctx context.Context, ws *v1alpha1.Workspace, s
 	}
 }
 
-func (s *Server) DeleteWorkspace(ctx context.Context, req *v1alpha1.DeleteWorkspaceRequest) (*v1alpha1.DeleteWorkspaceResponse, error) {
+func (s *Server) DeleteWorkspace(ctx context.Context, req *v1alpha1.DeleteWorkspaceRequest) (*emptypb.Empty, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
+	atespace := atespaceOrDefault(req.Atespace)
 	wsName := req.Name
 
 	// Acquire exclusive lock for this workspace.
@@ -206,23 +187,26 @@ func (s *Server) DeleteWorkspace(ctx context.Context, req *v1alpha1.DeleteWorksp
 
 	ws, err := s.store.GetWorkspace(ctx, atespace, wsName)
 	if errors.Is(err, store.ErrNotFound) {
-		return &v1alpha1.DeleteWorkspaceResponse{}, nil
+		return nil, status.Errorf(codes.NotFound, "workspace %q not found in atespace %q", wsName, atespace)
 	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "getting workspace: %v", err)
 	}
+	task, err := s.findTask(ctx, atespace, func(spec *v1alpha1.TaskSpec) bool { return spec.GetWorkspace().GetName() == wsName })
+	if err != nil {
+		return nil, err
+	}
+	if task != "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "workspace %q in atespace %q is still bound by task %q", wsName, atespace, task)
+	}
 
 	if err := s.workspaces.Delete(ctx, atespace, ws.GetMetadata().GetUid()); err != nil {
-		code := codes.Internal
-		if substrate.IsTransientError(err) {
-			code = codes.Unavailable
-		}
-		return nil, status.Errorf(code, "deleting workspace resources on substrate: %v", err)
+		return nil, substrateError(err, "deleting workspace resources on substrate")
 	}
 	if err := s.store.DeleteWorkspace(ctx, atespace, wsName); err != nil {
 		return nil, status.Errorf(codes.Internal, "deleting workspace: %v", err)
 	}
-	return &v1alpha1.DeleteWorkspaceResponse{}, nil
+	return &emptypb.Empty{}, nil
 }
 
 func workspaceSpecEqual(a, b *v1alpha1.WorkspaceSpec) bool {
@@ -233,18 +217,4 @@ func workspaceSpecEqual(a, b *v1alpha1.WorkspaceSpec) bool {
 		b = &v1alpha1.WorkspaceSpec{}
 	}
 	return proto.Equal(a, b)
-}
-
-// TODO: Drop this check once SetupCoordinator is wired to the pull-based runner.
-func firstUnimplementedWorkspaceField(spec *v1alpha1.WorkspaceSpec) string {
-	if spec == nil {
-		return ""
-	}
-	if spec.GetProfile() != nil {
-		return "spec.profile"
-	}
-	if spec.GetSetup().GetGateway() != nil {
-		return "spec.setup.gateway"
-	}
-	return ""
 }

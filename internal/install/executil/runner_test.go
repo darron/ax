@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -42,6 +43,43 @@ func (f *fakeRunner) LookPath(name string) (string, error) {
 
 func (f *fakeRunner) Run(_ context.Context, spec Spec) (Result, error) {
 	return f.runFn(spec)
+}
+
+func TestRunningContainerRuntimes(t *testing.T) {
+	t.Setenv("CONTAINER_CLI", "")
+
+	var probed []string
+	r := &fakeRunner{
+		paths: map[string]string{"docker": "/usr/bin/docker", "podman": "/usr/bin/podman"},
+		runFn: func(spec Spec) (Result, error) {
+			probed = append(probed, spec.Name)
+			return Result{}, nil
+		},
+	}
+	rts, err := RunningContainerRuntimes(context.Background(), r)
+	if err != nil {
+		t.Fatalf("RunningContainerRuntimes: %v", err)
+	}
+	want := []ContainerRuntime{{Binary: "/usr/bin/docker"}, {Binary: "/usr/bin/podman", IsPodman: true}}
+	if !slices.Equal(rts, want) {
+		t.Fatalf("RunningContainerRuntimes = %+v, want %+v", rts, want)
+	}
+
+	// ResolveContainerRuntime stops at the first running engine.
+	probed = nil
+	rt, err := ResolveContainerRuntime(context.Background(), r)
+	if err != nil {
+		t.Fatalf("ResolveContainerRuntime: %v", err)
+	}
+	if rt != want[0] || !slices.Equal(probed, []string{"/usr/bin/docker"}) {
+		t.Fatalf("ResolveContainerRuntime = %+v after probing %v, want %+v after probing only docker", rt, probed, want[0])
+	}
+
+	// CONTAINER_CLI names the only runtime.
+	t.Setenv("CONTAINER_CLI", "podman")
+	if rts, err := RunningContainerRuntimes(context.Background(), r); err != nil || !slices.Equal(rts, want[1:]) {
+		t.Fatalf("RunningContainerRuntimes with CONTAINER_CLI=podman = %+v, %v; want %+v", rts, err, want[1:])
+	}
 }
 
 func TestParseKindMajorMinor(t *testing.T) {
@@ -223,41 +261,6 @@ func TestValidateContainerHost(t *testing.T) {
 		}
 		if !strings.Contains(warn.String(), "Warning:") {
 			t.Fatalf("expected memory warning, got %q", warn.String())
-		}
-	})
-}
-
-func TestResolveStudioBinary(t *testing.T) {
-	t.Run("prefers_AX_STUDIO_BIN_override", func(t *testing.T) {
-		tmp := t.TempDir()
-		custom := filepath.Join(tmp, "my-ax-studio")
-		if err := os.WriteFile(custom, []byte("#!/bin/sh\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("AX_STUDIO_BIN", custom)
-
-		got, err := ResolveStudioBinary(&fakeRunner{})
-		if err != nil || got != custom {
-			t.Fatalf("ResolveStudioBinary = (%q, %v), want %q", got, err, custom)
-		}
-	})
-
-	t.Run("resolves_from_managed_ax_bin_dir", func(t *testing.T) {
-		t.Setenv("AX_STUDIO_BIN", "")
-		axHome := t.TempDir()
-		t.Setenv("AX_HOME", axHome)
-		binDir := filepath.Join(axHome, "bin")
-		if err := os.MkdirAll(binDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		installed := filepath.Join(binDir, "ax-studio")
-		if err := os.WriteFile(installed, []byte("#!/bin/sh\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-
-		got, err := ResolveStudioBinary(&fakeRunner{})
-		if err != nil || got != installed {
-			t.Fatalf("ResolveStudioBinary = (%q, %v), want %q", got, err, installed)
 		}
 	})
 }

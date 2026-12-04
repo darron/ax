@@ -1,14 +1,20 @@
 # Releasing AX
 
 Pushing a `vX.Y.Z` or `vX.Y.Z-PRERELEASE` tag publishes a release.
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs two
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs three
 jobs:
 
-1. **images** builds `ax-server` and `ax-task-runner` for `linux/amd64` and
-   `linux/arm64` and pushes them as `ghcr.io/google/ax/<image>:<tag>`.
-2. **release** builds the `ax` CLI, renders the install manifests with both
-   images pinned by digest, and publishes the GitHub release with them
-   attached.
+1. **images** builds `ax-server`, `ax-runner`, and `ax-runner-volume` for
+   `linux/amd64` and `linux/arm64` and pushes them as
+   `ghcr.io/google/ax/<image>:<tag>`.
+2. **release** builds the `ax` CLI, renders the install manifests with
+   `ax-server` and the runner volume pinned by digest, verifies `install.sh`,
+   and publishes the GitHub release with them attached. The release notes list
+   the digest-pinned `ax-runner` image for `spec.profile.image`.
+3. **verify-release** installs the published release via `install.sh`, runs
+   `ax local start` and `ax install` on Kind with no image flags, applies the
+   release's `postgres.yaml` and `ax-server.yaml` manifests, and runs
+   `examples/simple.yaml` and a task against the published images.
 
 If the images job fails, no release is created. Every run's image digests are
 in its job summary.
@@ -18,11 +24,8 @@ This workflow is the release-on-tag stage of the build and release epic
 
 ## Cutting a release
 
-1. Check that `main` is green, including the nightly E2E run, that `go.mod`
-   pins the Substrate release you want to ship against, and (once
-   `agentexecutor/studio` has published releases) that `PINNED_STUDIO_VERSION`
-   and `pinned_studio_sha256` in [`install.sh`](../install.sh) match an AX
-   Studio release built against this `v1alpha1` API.
+1. Check that `main` is green, including the nightly E2E run, and that `go.mod`
+   pins the Substrate release you want to ship against.
 2. Tag a commit on `main` (or a `release-*` branch; the workflow refuses any
    other commit) and push the tag:
 
@@ -46,9 +49,10 @@ stable tag, so a patch to an older line does not take Latest from a newer one.
 |---|---|
 | `ax_<os>_<arch>.tar.gz` | The `ax` CLI for linux and darwin, amd64 and arm64. Static, and `ax version` prints the tag. |
 | `checksums.txt` | SHA-256 of every archive, in `sha256sum` format. |
-| `install.sh` | The CLI installer from the repository root, when the tag has one, so `releases/latest/download/install.sh` always matches the latest archives. |
-| `ax-server.yaml` | [`deploy/ax-server.yaml`](../deploy/ax-server.yaml) with `ax-server` and the default task image pinned by digest. `AX_RUNNER_VOLUME_IMAGE` is left empty, so tasks run the runner baked into their image. |
+| `install.sh` | The CLI installer from the repository root, when the tag has one, so `releases/latest/download/install.sh` always matches the latest archives. The documented install command uses `install.sh` from `main` with `AX_VERSION`, so `install.sh` must keep working with older releases' assets. |
+| `ax-server.yaml` | [`deploy/ax-server.yaml`](../deploy/ax-server.yaml) with `ax-server` and the runner volume pinned by digest. |
 | `postgres.yaml` | [`deploy/postgres.yaml`](../deploy/postgres.yaml), unchanged. |
+| `images.env` | The digest-pinned image references (`AX_SERVER_IMAGE`, `AX_RUNNER_IMAGE`, `AX_RUNNER_VOLUME_REF`). `install.sh` prints them after installing `ax`. |
 
 The release notes start with install commands, the Substrate version from
 `go.mod`, and the image digests, followed by GitHub's generated notes since the
@@ -56,10 +60,17 @@ previous stable tag.
 
 ## Images
 
-Images go to `ghcr.io/google/ax/ax-server` and
-`ghcr.io/google/ax/ax-task-runner` (`version.ImageRepo` in
+Images go to `ghcr.io/google/ax/ax-server`, `ghcr.io/google/ax/ax-runner`,
+and `ghcr.io/google/ax/ax-runner-volume` (`version.ImageRepo` in
 [`internal/version`](../internal/version/version.go)), tagged with the release
-tag. The highest stable release also moves `:latest`.
+tag. The highest stable release also moves `:latest`. The list is
+`RELEASE_IMAGES` in [`hack/release/lib.sh`](../hack/release/lib.sh); a new
+image is published only once it is added there.
+
+`ax-runner-volume` (`Dockerfile.runner-volume`) holds only the static
+`ax-runner` binary. ax-server's `AX_RUNNER_VOLUME_IMAGE` is set to it, and
+every task mounts the runner read-only at `/opt/ax` instead of needing it
+built into the task image (#620).
 
 Before building, the images job refuses Dockerfiles that pin
 `ARG TARGETARCH=amd64` (AX before v0.4), which would put amd64 binaries in the
@@ -67,23 +78,25 @@ arm64 images. After pushing, it checks that each platform's image holds that
 platform's binary.
 
 The binaries are stamped with the tag through
-`github.com/google/ax/internal/version.Version`. `version.Image("ax-server")`
-returns the image of the binary's own release (`:latest` for a dev build), for
-`ax install` defaults once a release is published (see the `TODO(release)` in
-`internal/install/axdeploy`).
+`github.com/google/ax/internal/version.Version`, and the release workflow also
+stamps the published `ax-server` and `ax-runner-volume` digests through
+`ServerImageDigest` and `RunnerVolumeImageDigest` in the same package (via
+`AX_SERVER_IMAGE` and `AX_RUNNER_VOLUME_IMAGE` in
+`hack/release/build-binaries.sh`). Release builds of `ax local` and
+`ax install` default `--server-image` to
+`version.Image("ax-server") + "@" + version.ServerImageDigest` (falling back to
+the tag-only reference resolved at install time when `ServerImageDigest` is
+unset), and `--runner-volume-image` in the same way; unversioned dev builds
+still require both flags or `$AX_SERVER_IMAGE` and `$AX_RUNNER_VOLUME_IMAGE`.
 
-GitHub creates a new package as private:
-after the first release, an owner of the `google` organization must make both
-packages public and link them to this repository, otherwise clusters cannot
-pull them without credentials.
+GitHub creates a new package as private: after the first release that
+publishes a new package, an owner of the `google` organization must make it
+public and link it to this repository, otherwise clusters cannot pull it
+without credentials.
 
 Agent task images (Claude Code, Antigravity, ...) are not built here. Their
 builds and releases live in
 [agentexecutor/images](https://github.com/agentexecutor/images).
-
-The runner volume image (`Dockerfile.runner-volume`) is not released yet. To
-publish it later, add it to `RELEASE_IMAGES` in `hack/release/lib.sh` and
-teach `publish-images.sh` that it holds `ax-task-runner` at `/ax-task-runner`.
 
 `hack/publish-multiarch-images.sh` pushes images to a personal registry for
 development. It is not part of releases.

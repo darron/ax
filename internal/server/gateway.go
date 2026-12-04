@@ -23,16 +23,14 @@ import (
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func (s *Server) GetGateway(ctx context.Context, req *v1alpha1.GetGatewayRequest) (*v1alpha1.Gateway, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = "default"
-	}
+	atespace := atespaceOrDefault(req.Atespace)
 	gw, err := s.store.GetGateway(ctx, atespace, req.Name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -44,41 +42,49 @@ func (s *Server) GetGateway(ctx context.Context, req *v1alpha1.GetGatewayRequest
 }
 
 func (s *Server) ListGateways(ctx context.Context, req *v1alpha1.ListGatewaysRequest) (*v1alpha1.ListGatewaysResponse, error) {
-	atespace := ""
-	if req != nil {
-		atespace = req.Atespace
+	if errs := apivalidation.ValidateListGatewaysRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
+	}
+	atespace := req.GetAtespace()
+	offset, size, err := pageStart(atespace, req.GetPageSize(), req.GetPageToken())
+	if err != nil {
+		return nil, err
 	}
 	gateways, err := s.store.ListGateways(ctx, atespace)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing gateways: %v", err)
 	}
-	return &v1alpha1.ListGatewaysResponse{Gateways: gateways}, nil
+	// The store returns every gateway; the page starts at offset.
+	gateways, next := pageOf(gateways[min(offset, int64(len(gateways))):], atespace, offset, size)
+	return &v1alpha1.ListGatewaysResponse{Gateways: gateways, NextPageToken: next}, nil
 }
 
 func (s *Server) CreateGateway(ctx context.Context, req *v1alpha1.CreateGatewayRequest) (*v1alpha1.Gateway, error) {
-	if req == nil || req.Gateway == nil {
+	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "gateway required")
+	}
+	// Validate the request, including the object within it.
+	if errs := apivalidation.ValidateCreateGatewayRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
 	}
 	return s.saveGateway(ctx, req.Gateway, true)
 }
 
 func (s *Server) UpdateGateway(ctx context.Context, req *v1alpha1.UpdateGatewayRequest) (*v1alpha1.Gateway, error) {
-	if req == nil || req.Gateway == nil {
+	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "gateway required")
+	}
+	// Validate the request, including the object within it.
+	if errs := apivalidation.ValidateUpdateGatewayRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
 	}
 	return s.saveGateway(ctx, req.Gateway, false)
 }
 
-// saveGateway validates and saves gw. The gateway must be new when create is
-// set, and must exist otherwise.
+// saveGateway saves gw. The gateway must be new when create is set, and must
+// exist otherwise.
 func (s *Server) saveGateway(ctx context.Context, gw *v1alpha1.Gateway, create bool) (*v1alpha1.Gateway, error) {
-	if err := apivalidation.ValidateGateway(gw); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	atespace := gw.Metadata.Atespace
-	if atespace == "" {
-		atespace = "default"
-	}
+	atespace := atespaceOrDefault(gw.Metadata.Atespace)
 	gwName := gw.Metadata.Name
 
 	// Acquire exclusive lock for this gateway
@@ -99,9 +105,7 @@ func (s *Server) saveGateway(ctx context.Context, gw *v1alpha1.Gateway, create b
 	if !create && !exists {
 		return nil, status.Errorf(codes.NotFound, "gateway %q not found in atespace %q", gwName, atespace)
 	}
-	gw.Metadata = defaultMetadata(gw.Metadata, func(string, string) *v1alpha1.ObjectMeta {
-		return existing.GetMetadata()
-	})
+	gw.Metadata = defaultMetadata(gw.Metadata, existing.GetMetadata())
 
 	if err := s.store.SaveGateway(ctx, gw); err != nil {
 		return nil, status.Errorf(codes.Internal, "saving gateway: %v", err)
@@ -109,14 +113,11 @@ func (s *Server) saveGateway(ctx context.Context, gw *v1alpha1.Gateway, create b
 	return gw, nil
 }
 
-func (s *Server) DeleteGateway(ctx context.Context, req *v1alpha1.DeleteGatewayRequest) (*v1alpha1.DeleteGatewayResponse, error) {
+func (s *Server) DeleteGateway(ctx context.Context, req *v1alpha1.DeleteGatewayRequest) (*emptypb.Empty, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = "default"
-	}
+	atespace := atespaceOrDefault(req.Atespace)
 	gwName := req.Name
 
 	// Acquire exclusive lock for this gateway
@@ -126,8 +127,21 @@ func (s *Server) DeleteGateway(ctx context.Context, req *v1alpha1.DeleteGatewayR
 	}
 	defer unlock()
 
+	if _, err := s.store.GetGateway(ctx, atespace, gwName); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "gateway %q not found in atespace %q", gwName, atespace)
+		}
+		return nil, status.Errorf(codes.Internal, "getting gateway: %v", err)
+	}
+	task, err := s.findTask(ctx, atespace, func(spec *v1alpha1.TaskSpec) bool { return spec.GetGateway().GetName() == gwName })
+	if err != nil {
+		return nil, err
+	}
+	if task != "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "gateway %q in atespace %q is still bound by task %q", gwName, atespace, task)
+	}
 	if err := s.store.DeleteGateway(ctx, atespace, gwName); err != nil {
 		return nil, status.Errorf(codes.Internal, "deleting gateway: %v", err)
 	}
-	return &v1alpha1.DeleteGatewayResponse{}, nil
+	return &emptypb.Empty{}, nil
 }

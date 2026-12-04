@@ -18,6 +18,12 @@
 #
 #   hack/release/build-binaries.sh <version> [out-dir]
 #
+# When AX_SERVER_IMAGE or AX_RUNNER_VOLUME_IMAGE is set to a digest-pinned
+# reference (<repo>@sha256:...), its digest is stamped into
+# internal/version.ServerImageDigest or RunnerVolumeImageDigest so release
+# builds default `--server-image` or `--runner-volume-image` to
+# `<version>@sha256:<digest>` without a runtime tag lookup.
+#
 # Writes to out-dir (default bin/release), for every platform in CLI_PLATFORMS
 # (hack/release/lib.sh):
 #
@@ -49,6 +55,22 @@ cd "${ROOT}"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
+# image_digest prints the digest of the digest-pinned reference
+# (<repo>@sha256:...) in variable $1, or nothing if the variable is unset. The
+# ax binary is stamped with the digests so release builds pin their matching
+# images without relying on a mutable tag.
+image_digest() {
+  local ref="${!1:-}"
+  [[ -n "${ref}" ]] || return 0
+  if [[ "${ref}" != *@* || ! "${ref##*@}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "error: $1 must carry a @sha256:<64hex> digest (got '${ref}')" >&2
+    return 1
+  fi
+  echo "${ref##*@}"
+}
+server_digest="$(image_digest AX_SERVER_IMAGE)"
+runner_volume_digest="$(image_digest AX_RUNNER_VOLUME_IMAGE)"
+
 archives=()
 for platform in "${CLI_PLATFORMS[@]}"; do
   os="${platform%/*}"
@@ -57,7 +79,7 @@ for platform in "${CLI_PLATFORMS[@]}"; do
   echo "==> Building ${archive} (${VERSION})"
   mkdir -p "${work}/${os}_${arch}"
   GOOS="${os}" GOARCH="${arch}" CGO_ENABLED=0 \
-    go build -trimpath -ldflags="$(go_ldflags "${VERSION}")" \
+    go build -trimpath -ldflags="$(go_ldflags "${VERSION}" "${server_digest}" "${runner_volume_digest}")" \
     -o "${work}/${os}_${arch}/ax" ./cmd/ax
   # Fixed owner, mode, order, and timestamps (tar and gzip) so the archive
   # depends only on the binary.

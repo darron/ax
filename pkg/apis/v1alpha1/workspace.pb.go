@@ -38,9 +38,13 @@ const (
 // WorkspaceRef binds a Task to a Workspace in the same atespace.
 type WorkspaceRef struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// +k8s:required
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// Optional mount / working directory path inside the sandbox.
 	// Defaults to "/workspace" when omitted.
+	//
+	// +k8s:optional
+	// +k8s:format=ax-absolute-path
 	Path          string `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -93,12 +97,15 @@ func (x *WorkspaceRef) GetPath() string {
 // Workspace defines a pre-warmed, shareable environment recipe and its cached
 // snapshots across one or more compute Profiles.
 type Workspace struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ApiVersion    string                 `protobuf:"bytes,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
-	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
-	Metadata      *ObjectMeta            `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	Spec          *WorkspaceSpec         `protobuf:"bytes,4,opt,name=spec,proto3" json:"spec,omitempty"`
-	Status        *WorkspaceStatus       `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	ApiVersion string                 `protobuf:"bytes,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
+	Kind       string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	// +k8s:required
+	Metadata *ObjectMeta `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	// +k8s:optional
+	Spec *WorkspaceSpec `protobuf:"bytes,4,opt,name=spec,proto3" json:"spec,omitempty"`
+	// Set by the server; ignored on input.
+	Status        *WorkspaceStatus `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -176,16 +183,21 @@ type WorkspaceSpec struct {
 	Mcp *MCPConfig `protobuf:"bytes,1,opt,name=mcp,proto3" json:"mcp,omitempty"`
 	// Default compute profile (image, resources, ate_template) used to
 	// pre-warm the workspace snapshot upon Workspace creation for fast warm task
-	// startup, and used as the fallback profile for Tasks binding this Workspace
-	// that omit TaskSpec.profile.
+	// startup, and used as the profile of Tasks binding this Workspace that omit
+	// TaskSpec.profile. When set, it must set image or ate_template.name; a
+	// Workspace with setup steps must set it.
 	//
 	// WorkspaceSpec.profile never restricts or merges fields into an explicit
 	// TaskSpec.profile: if a Task sets its own profile and it differs from
 	// WorkspaceSpec.profile, the Task uses its own profile as-is and cold-boots
 	// workspace setup rather than starting from the pre-warmed snapshot.
+	//
+	// +k8s:optional
 	Profile *Profile `protobuf:"bytes,2,opt,name=profile,proto3" json:"profile,omitempty"`
 	// Setup steps executed once in a setup actor and captured into the workspace
 	// snapshot.
+	//
+	// +k8s:optional
 	Setup         *WorkspaceSetup `protobuf:"bytes,3,opt,name=setup,proto3" json:"setup,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -248,10 +260,16 @@ type WorkspaceSetup struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Git repositories cloned during setup. On task wakeup from a snapshot, the
 	// runner fetches remote refs to keep HEAD fresh.
+	//
+	// +k8s:optional
 	Git []*GitRepo `protobuf:"bytes,1,rep,name=git,proto3" json:"git,omitempty"`
 	// Small inline files written relative to the workspace root (e.g. AGENTS.md).
+	//
+	// +k8s:optional
 	Files []*File `protobuf:"bytes,2,rep,name=files,proto3" json:"files,omitempty"`
 	// Skills fetched from registries into /workspace/.ax/skills/.
+	//
+	// +k8s:optional
 	Skills *SkillsConfig `protobuf:"bytes,3,opt,name=skills,proto3" json:"skills,omitempty"`
 	// Deterministic dependency installation commands executed in order
 	// (e.g. "npm ci", "pip install -r requirements.txt", "go mod download").
@@ -259,6 +277,8 @@ type WorkspaceSetup struct {
 	// Optional Gateway granted ONLY to the temporary setup actor during pre-warm
 	// (e.g. private git repo credentials, package registries). Task actors never
 	// inherit setup.gateway and must explicitly bind their own gateway.
+	//
+	// +k8s:optional
 	Gateway       *GatewayRef `protobuf:"bytes,5,opt,name=gateway,proto3" json:"gateway,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -331,14 +351,28 @@ func (x *WorkspaceSetup) GetGateway() *GatewayRef {
 
 type GitRepo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// +k8s:optional
+	// +k8s:customValidation # a relative path below the workspace root
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// HTTPS repository URL (SSH is unsupported through the egress gateway).
+	//
+	// +k8s:required
+	// +k8s:format=ax-git-argument
+	// +k8s:customValidation # not blank, not an SSH URL
 	Repo string `protobuf:"bytes,2,opt,name=repo,proto3" json:"repo,omitempty"`
 	// Checkout directory relative to the workspace root (defaults to "." when set
 	// explicitly, or derived from name / repo URL when omitted).
-	Dir   string `protobuf:"bytes,3,opt,name=dir,proto3" json:"dir,omitempty"`
-	Depth int32  `protobuf:"varint,4,opt,name=depth,proto3" json:"depth,omitempty"`
+	//
+	// +k8s:optional
+	// +k8s:customValidation # a relative path within the workspace root
+	Dir string `protobuf:"bytes,3,opt,name=dir,proto3" json:"dir,omitempty"`
+	// +k8s:optional
+	// +k8s:minimum=0
+	Depth int32 `protobuf:"varint,4,opt,name=depth,proto3" json:"depth,omitempty"`
 	// Target branch, tag, or commit SHA to check out (defaults to "main").
+	//
+	// +k8s:optional
+	// +k8s:format=ax-git-argument
 	Ref           string `protobuf:"bytes,5,opt,name=ref,proto3" json:"ref,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -410,9 +444,11 @@ func (x *GitRepo) GetRef() string {
 }
 
 type File struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
-	Content       string                 `protobuf:"bytes,2,opt,name=content,proto3" json:"content,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	// +k8s:customValidation # a relative path of a file within the workspace root
+	Path          string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Content       string `protobuf:"bytes,2,opt,name=content,proto3" json:"content,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -655,6 +691,9 @@ type SkillsConfig struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	Registries []*SkillRegistry       `protobuf:"bytes,1,rep,name=registries,proto3" json:"registries,omitempty"`
 	// Optional destination path; defaults to <workspace>/.ax/skills when omitted.
+	//
+	// +k8s:optional
+	// +k8s:customValidation # absolute, or a relative path within the workspace root
 	Path          string `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -881,10 +920,17 @@ func (x *GetWorkspaceRequest) GetName() string {
 }
 
 type ListWorkspacesRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Atespace      string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
-	Limit         int64                  `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
-	Offset        int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Atespace string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	// Maximum number of workspaces to return; the server may return fewer. If unset,
+	// at most 50 are returned. Values above 1000 are coerced to 1000.
+	//
+	// +k8s:optional
+	// +k8s:minimum=1
+	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// Page token from a previous ListWorkspaces response. Leave empty for the first
+	// page.
+	PageToken     string `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -926,23 +972,25 @@ func (x *ListWorkspacesRequest) GetAtespace() string {
 	return ""
 }
 
-func (x *ListWorkspacesRequest) GetLimit() int64 {
+func (x *ListWorkspacesRequest) GetPageSize() int32 {
 	if x != nil {
-		return x.Limit
+		return x.PageSize
 	}
 	return 0
 }
 
-func (x *ListWorkspacesRequest) GetOffset() int64 {
+func (x *ListWorkspacesRequest) GetPageToken() string {
 	if x != nil {
-		return x.Offset
+		return x.PageToken
 	}
-	return 0
+	return ""
 }
 
 type ListWorkspacesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Workspaces    []*Workspace           `protobuf:"bytes,1,rep,name=workspaces,proto3" json:"workspaces,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Workspaces []*Workspace           `protobuf:"bytes,1,rep,name=workspaces,proto3" json:"workspaces,omitempty"`
+	// Token for the next page. Empty if this is the last page.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -984,10 +1032,19 @@ func (x *ListWorkspacesResponse) GetWorkspaces() []*Workspace {
 	return nil
 }
 
+func (x *ListWorkspacesResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
 // CreateWorkspaceRequest creates an immutable Workspace resource.
 type CreateWorkspaceRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Workspace     *Workspace             `protobuf:"bytes,1,opt,name=workspace,proto3" json:"workspace,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	// +k8s:customValidation # setup steps need a profile
+	Workspace     *Workspace `protobuf:"bytes,1,opt,name=workspace,proto3" json:"workspace,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1081,42 +1138,6 @@ func (x *DeleteWorkspaceRequest) GetName() string {
 	return ""
 }
 
-type DeleteWorkspaceResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *DeleteWorkspaceResponse) Reset() {
-	*x = DeleteWorkspaceResponse{}
-	mi := &file_pkg_apis_v1alpha1_workspace_proto_msgTypes[17]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DeleteWorkspaceResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DeleteWorkspaceResponse) ProtoMessage() {}
-
-func (x *DeleteWorkspaceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_workspace_proto_msgTypes[17]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DeleteWorkspaceResponse.ProtoReflect.Descriptor instead.
-func (*DeleteWorkspaceResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_workspace_proto_rawDescGZIP(), []int{17}
-}
-
 var File_pkg_apis_v1alpha1_workspace_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_workspace_proto_rawDesc = "" +
@@ -1183,21 +1204,22 @@ const file_pkg_apis_v1alpha1_workspace_proto_rawDesc = "" +
 	"\x10last_setup_error\x18\x03 \x01(\tR\x0elastSetupError\"E\n" +
 	"\x13GetWorkspaceRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"a\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"o\n" +
 	"\x15ListWorkspacesRequest\x12\x1a\n" +
-	"\batespace\x18\x01 \x01(\tR\batespace\x12\x14\n" +
-	"\x05limit\x18\x02 \x01(\x03R\x05limit\x12\x16\n" +
-	"\x06offset\x18\x03 \x01(\x03R\x06offset\"P\n" +
+	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x03 \x01(\tR\tpageToken\"x\n" +
 	"\x16ListWorkspacesResponse\x126\n" +
 	"\n" +
 	"workspaces\x18\x01 \x03(\v2\x16.ax.v1alpha1.WorkspaceR\n" +
-	"workspaces\"N\n" +
+	"workspaces\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"N\n" +
 	"\x16CreateWorkspaceRequest\x124\n" +
 	"\tworkspace\x18\x01 \x01(\v2\x16.ax.v1alpha1.WorkspaceR\tworkspace\"H\n" +
 	"\x16DeleteWorkspaceRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x19\n" +
-	"\x17DeleteWorkspaceResponseB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\x04name\x18\x02 \x01(\tR\x04nameB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var (
 	file_pkg_apis_v1alpha1_workspace_proto_rawDescOnce sync.Once
@@ -1211,47 +1233,46 @@ func file_pkg_apis_v1alpha1_workspace_proto_rawDescGZIP() []byte {
 	return file_pkg_apis_v1alpha1_workspace_proto_rawDescData
 }
 
-var file_pkg_apis_v1alpha1_workspace_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_pkg_apis_v1alpha1_workspace_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_pkg_apis_v1alpha1_workspace_proto_goTypes = []any{
-	(*WorkspaceRef)(nil),            // 0: ax.v1alpha1.WorkspaceRef
-	(*Workspace)(nil),               // 1: ax.v1alpha1.Workspace
-	(*WorkspaceSpec)(nil),           // 2: ax.v1alpha1.WorkspaceSpec
-	(*WorkspaceSetup)(nil),          // 3: ax.v1alpha1.WorkspaceSetup
-	(*GitRepo)(nil),                 // 4: ax.v1alpha1.GitRepo
-	(*File)(nil),                    // 5: ax.v1alpha1.File
-	(*MCPConfig)(nil),               // 6: ax.v1alpha1.MCPConfig
-	(*MCPRegistry)(nil),             // 7: ax.v1alpha1.MCPRegistry
-	(*MCPServer)(nil),               // 8: ax.v1alpha1.MCPServer
-	(*SkillsConfig)(nil),            // 9: ax.v1alpha1.SkillsConfig
-	(*SkillRegistry)(nil),           // 10: ax.v1alpha1.SkillRegistry
-	(*WorkspaceStatus)(nil),         // 11: ax.v1alpha1.WorkspaceStatus
-	(*GetWorkspaceRequest)(nil),     // 12: ax.v1alpha1.GetWorkspaceRequest
-	(*ListWorkspacesRequest)(nil),   // 13: ax.v1alpha1.ListWorkspacesRequest
-	(*ListWorkspacesResponse)(nil),  // 14: ax.v1alpha1.ListWorkspacesResponse
-	(*CreateWorkspaceRequest)(nil),  // 15: ax.v1alpha1.CreateWorkspaceRequest
-	(*DeleteWorkspaceRequest)(nil),  // 16: ax.v1alpha1.DeleteWorkspaceRequest
-	(*DeleteWorkspaceResponse)(nil), // 17: ax.v1alpha1.DeleteWorkspaceResponse
-	(*ObjectMeta)(nil),              // 18: ax.v1alpha1.ObjectMeta
-	(*Profile)(nil),                 // 19: ax.v1alpha1.Profile
-	(*GatewayRef)(nil),              // 20: ax.v1alpha1.GatewayRef
-	(*Condition)(nil),               // 21: ax.v1alpha1.Condition
+	(*WorkspaceRef)(nil),           // 0: ax.v1alpha1.WorkspaceRef
+	(*Workspace)(nil),              // 1: ax.v1alpha1.Workspace
+	(*WorkspaceSpec)(nil),          // 2: ax.v1alpha1.WorkspaceSpec
+	(*WorkspaceSetup)(nil),         // 3: ax.v1alpha1.WorkspaceSetup
+	(*GitRepo)(nil),                // 4: ax.v1alpha1.GitRepo
+	(*File)(nil),                   // 5: ax.v1alpha1.File
+	(*MCPConfig)(nil),              // 6: ax.v1alpha1.MCPConfig
+	(*MCPRegistry)(nil),            // 7: ax.v1alpha1.MCPRegistry
+	(*MCPServer)(nil),              // 8: ax.v1alpha1.MCPServer
+	(*SkillsConfig)(nil),           // 9: ax.v1alpha1.SkillsConfig
+	(*SkillRegistry)(nil),          // 10: ax.v1alpha1.SkillRegistry
+	(*WorkspaceStatus)(nil),        // 11: ax.v1alpha1.WorkspaceStatus
+	(*GetWorkspaceRequest)(nil),    // 12: ax.v1alpha1.GetWorkspaceRequest
+	(*ListWorkspacesRequest)(nil),  // 13: ax.v1alpha1.ListWorkspacesRequest
+	(*ListWorkspacesResponse)(nil), // 14: ax.v1alpha1.ListWorkspacesResponse
+	(*CreateWorkspaceRequest)(nil), // 15: ax.v1alpha1.CreateWorkspaceRequest
+	(*DeleteWorkspaceRequest)(nil), // 16: ax.v1alpha1.DeleteWorkspaceRequest
+	(*ObjectMeta)(nil),             // 17: ax.v1alpha1.ObjectMeta
+	(*Profile)(nil),                // 18: ax.v1alpha1.Profile
+	(*GatewayRef)(nil),             // 19: ax.v1alpha1.GatewayRef
+	(*Condition)(nil),              // 20: ax.v1alpha1.Condition
 }
 var file_pkg_apis_v1alpha1_workspace_proto_depIdxs = []int32{
-	18, // 0: ax.v1alpha1.Workspace.metadata:type_name -> ax.v1alpha1.ObjectMeta
+	17, // 0: ax.v1alpha1.Workspace.metadata:type_name -> ax.v1alpha1.ObjectMeta
 	2,  // 1: ax.v1alpha1.Workspace.spec:type_name -> ax.v1alpha1.WorkspaceSpec
 	11, // 2: ax.v1alpha1.Workspace.status:type_name -> ax.v1alpha1.WorkspaceStatus
 	6,  // 3: ax.v1alpha1.WorkspaceSpec.mcp:type_name -> ax.v1alpha1.MCPConfig
-	19, // 4: ax.v1alpha1.WorkspaceSpec.profile:type_name -> ax.v1alpha1.Profile
+	18, // 4: ax.v1alpha1.WorkspaceSpec.profile:type_name -> ax.v1alpha1.Profile
 	3,  // 5: ax.v1alpha1.WorkspaceSpec.setup:type_name -> ax.v1alpha1.WorkspaceSetup
 	4,  // 6: ax.v1alpha1.WorkspaceSetup.git:type_name -> ax.v1alpha1.GitRepo
 	5,  // 7: ax.v1alpha1.WorkspaceSetup.files:type_name -> ax.v1alpha1.File
 	9,  // 8: ax.v1alpha1.WorkspaceSetup.skills:type_name -> ax.v1alpha1.SkillsConfig
-	20, // 9: ax.v1alpha1.WorkspaceSetup.gateway:type_name -> ax.v1alpha1.GatewayRef
+	19, // 9: ax.v1alpha1.WorkspaceSetup.gateway:type_name -> ax.v1alpha1.GatewayRef
 	7,  // 10: ax.v1alpha1.MCPConfig.registries:type_name -> ax.v1alpha1.MCPRegistry
 	8,  // 11: ax.v1alpha1.MCPConfig.servers:type_name -> ax.v1alpha1.MCPServer
 	8,  // 12: ax.v1alpha1.MCPRegistry.servers:type_name -> ax.v1alpha1.MCPServer
 	10, // 13: ax.v1alpha1.SkillsConfig.registries:type_name -> ax.v1alpha1.SkillRegistry
-	21, // 14: ax.v1alpha1.WorkspaceStatus.conditions:type_name -> ax.v1alpha1.Condition
+	20, // 14: ax.v1alpha1.WorkspaceStatus.conditions:type_name -> ax.v1alpha1.Condition
 	1,  // 15: ax.v1alpha1.ListWorkspacesResponse.workspaces:type_name -> ax.v1alpha1.Workspace
 	1,  // 16: ax.v1alpha1.CreateWorkspaceRequest.workspace:type_name -> ax.v1alpha1.Workspace
 	17, // [17:17] is the sub-list for method output_type
@@ -1274,7 +1295,7 @@ func file_pkg_apis_v1alpha1_workspace_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_apis_v1alpha1_workspace_proto_rawDesc), len(file_pkg_apis_v1alpha1_workspace_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   18,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

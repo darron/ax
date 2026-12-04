@@ -13,6 +13,11 @@ curl -H "ate-target-actor: default/task123" \
   http://atenet-router.ate-system.svc.cluster.local/readyz
 ```
 
+For an HTTPS router, ax-server connects to `--router-url` and verifies the
+certificate against `atenet-router.ate-system.svc` by default. If you rename
+the Service or install it in a different namespace, set `AX_ROUTER_SERVER_NAME`
+on ax-server to the DNS name in its certificate (`<service>.<namespace>.svc`).
+
 ## From your machine
 
 Port-forward the router, then talk to it the same way.

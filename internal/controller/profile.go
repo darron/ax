@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	"github.com/google/ax/internal/resources"
@@ -88,10 +89,7 @@ func (p profile) templateName(runnerImage string) string {
 }
 
 // ResolveProfileTemplate resolves p into a deterministic Substrate
-// ActorTemplate name and specification. When p omits image, defaultTaskImage is
-// used (falling back to v1alpha1.DefaultTaskImage if defaultTaskImage is empty).
-// Generic and workspace profiles never receive SDK-only guest capabilities;
-// those require a trusted task launcher and are selected by TaskReconciler.
+// ActorTemplate name and specification. p must set image or ateTemplate.name.
 //
 // The returned atespace is where the template lives: ateTemplate.atespace when set,
 // otherwise atespace (the task's own, defaulting to DefaultAtespace).
@@ -104,11 +102,10 @@ func (p profile) templateName(runnerImage string) string {
 // Otherwise, omitted resource limits fall back to Substrate's default CPU/memory
 // limits, SnapshotConfig.PreferredFidelity defaults to SNAPSHOT_FIDELITY_ROOTFS,
 // and the content-addressed template ("ax-<16-char-sha256>", hashed over the
-// resolved profile and runner volume image) is
-// returned ready for EnsureActorTemplate.
-// A non-empty runnerImage is mounted read-only into the template's container,
-// which then runs the runner from it (see substrate.MountRunnerVolume).
-func ResolveProfileTemplate(atespace string, p *v1alpha1.Profile, defaultTaskImage, runnerImage string) (string, string, *ateapipb.ActorTemplate, error) {
+// profile and runner volume image) is returned ready for EnsureActorTemplate.
+// runnerImage is mounted read-only into the template's container, which runs
+// the runner from it (see substrate.BuildActorTemplate).
+func ResolveProfileTemplate(atespace string, p *v1alpha1.Profile, runnerImage string) (string, string, *ateapipb.ActorTemplate, error) {
 	if atespace == "" {
 		atespace = v1alpha1.DefaultAtespace
 	}
@@ -116,12 +113,9 @@ func ResolveProfileTemplate(atespace string, p *v1alpha1.Profile, defaultTaskIma
 		return ProfileTemplateAtespace(atespace, p), tpl, nil, nil
 	}
 
-	if defaultTaskImage == "" {
-		defaultTaskImage = v1alpha1.DefaultTaskImage
-	}
 	image := p.GetImage()
 	if image == "" {
-		image = defaultTaskImage
+		return "", "", nil, errors.New("profile must set image or ateTemplate.name")
 	}
 
 	cpuMillicores := substrate.DefaultCPUMillicores
@@ -150,14 +144,13 @@ func ResolveProfileTemplate(atespace string, p *v1alpha1.Profile, defaultTaskIma
 	}
 	name := resolved.templateName(runnerImage)
 
-	tmpl := substrate.BuildActorTemplate(atespace, name, image, nil, nil, "", &ateapipb.ResourceRequirements{
+	tmpl := substrate.BuildActorTemplate(atespace, name, image, runnerImage, nil, "", &ateapipb.ResourceRequirements{
 		Limits: &ateapipb.Resources{
 			CpuMillicores: cpuMillicores,
 			MemoryBytes:   memoryBytes,
 		},
 	})
 	tmpl.SnapshotConfig.PreferredFidelity = resolved.snapshotFidelity
-	substrate.MountRunnerVolume(tmpl, runnerImage)
 	return atespace, name, tmpl, nil
 }
 
@@ -178,8 +171,8 @@ func ProfileTemplateAtespace(taskAtespace string, p *v1alpha1.Profile) string {
 // name and ensures it exists on Substrate: verifying user-supplied ateTemplate
 // references via GetActorTemplate without mutating them, or provisioning
 // AX-managed templates via EnsureActorTemplate.
-func ensureProfileTemplate(ctx context.Context, client *substrate.Client, atespace string, p *v1alpha1.Profile, defaultTaskImage, runnerImage string) (string, string, error) {
-	tplAtespace, tplName, tplSpec, err := ResolveProfileTemplate(atespace, p, defaultTaskImage, runnerImage)
+func ensureProfileTemplate(ctx context.Context, client *substrate.Client, atespace string, p *v1alpha1.Profile, runnerImage string) (string, string, error) {
+	tplAtespace, tplName, tplSpec, err := ResolveProfileTemplate(atespace, p, runnerImage)
 	if err != nil {
 		return "", "", err
 	}

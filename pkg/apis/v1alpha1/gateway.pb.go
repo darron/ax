@@ -38,8 +38,10 @@ const (
 
 // GatewayRef binds a Task to at most one Gateway in the same atespace.
 type GatewayRef struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	// +k8s:format=k8s-short-name
+	Name          string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -86,11 +88,13 @@ func (x *GatewayRef) GetName() string {
 // across Tasks while reserving GatewaySpec for future AX-level ergonomics
 // (e.g. opt-in auto_expand over Model/Workspace endpoints or shorthands).
 type Gateway struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ApiVersion    string                 `protobuf:"bytes,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
-	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
-	Metadata      *ObjectMeta            `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	Spec          *GatewaySpec           `protobuf:"bytes,4,opt,name=spec,proto3" json:"spec,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	ApiVersion string                 `protobuf:"bytes,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
+	Kind       string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	// +k8s:required
+	Metadata *ObjectMeta `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	// +k8s:optional
+	Spec          *GatewaySpec `protobuf:"bytes,4,opt,name=spec,proto3" json:"spec,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -156,7 +160,7 @@ func (x *Gateway) GetSpec() *GatewaySpec {
 type GatewaySpec struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Outbound allowlist rules imported directly from Agent Substrate's
-	// ateapi.v1 (http, https with effects.replace_headers, tls_passthrough).
+	// ateapi.v1 (http and https with effects.replace_headers, tls_passthrough).
 	// Copied into the bound task actor's EgressPolicy at task creation; later
 	// edits or deletes of the Gateway do not change existing tasks.
 	//
@@ -165,6 +169,10 @@ type GatewaySpec struct {
 	// per-atespace; see agent-substrate/substrate#431) and AX evaluates its
 	// ingress model. Once settled, GatewaySpec will import Substrate's ingress
 	// proto directly.
+	//
+	// +k8s:optional
+	// +k8s:eachVal=+k8s:opaqueType # a Substrate type
+	// +k8s:customValidation # one kind per rule, no hostname or credential that AX denies, ports on passthrough
 	Egress        []*v1.EgressRule `protobuf:"bytes,1,rep,name=egress,proto3" json:"egress,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -260,8 +268,17 @@ func (x *GetGatewayRequest) GetName() string {
 }
 
 type ListGatewaysRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Atespace      string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Atespace string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	// Maximum number of gateways to return; the server may return fewer. If unset,
+	// at most 50 are returned. Values above 1000 are coerced to 1000.
+	//
+	// +k8s:optional
+	// +k8s:minimum=1
+	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// Page token from a previous ListGateways response. Leave empty for the first
+	// page.
+	PageToken     string `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -303,9 +320,25 @@ func (x *ListGatewaysRequest) GetAtespace() string {
 	return ""
 }
 
+func (x *ListGatewaysRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListGatewaysRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
 type ListGatewaysResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Gateways      []*Gateway             `protobuf:"bytes,1,rep,name=gateways,proto3" json:"gateways,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Gateways []*Gateway             `protobuf:"bytes,1,rep,name=gateways,proto3" json:"gateways,omitempty"`
+	// Token for the next page. Empty if this is the last page.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -347,9 +380,17 @@ func (x *ListGatewaysResponse) GetGateways() []*Gateway {
 	return nil
 }
 
+func (x *ListGatewaysResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
 type CreateGatewayRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Gateway       *Gateway               `protobuf:"bytes,1,opt,name=gateway,proto3" json:"gateway,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	Gateway       *Gateway `protobuf:"bytes,1,opt,name=gateway,proto3" json:"gateway,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -392,8 +433,9 @@ func (x *CreateGatewayRequest) GetGateway() *Gateway {
 }
 
 type UpdateGatewayRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Gateway       *Gateway               `protobuf:"bytes,1,opt,name=gateway,proto3" json:"gateway,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	Gateway       *Gateway `protobuf:"bytes,1,opt,name=gateway,proto3" json:"gateway,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -487,42 +529,6 @@ func (x *DeleteGatewayRequest) GetName() string {
 	return ""
 }
 
-type DeleteGatewayResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *DeleteGatewayResponse) Reset() {
-	*x = DeleteGatewayResponse{}
-	mi := &file_pkg_apis_v1alpha1_gateway_proto_msgTypes[9]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DeleteGatewayResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DeleteGatewayResponse) ProtoMessage() {}
-
-func (x *DeleteGatewayResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_gateway_proto_msgTypes[9]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DeleteGatewayResponse.ProtoReflect.Descriptor instead.
-func (*DeleteGatewayResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_gateway_proto_rawDescGZIP(), []int{9}
-}
-
 var File_pkg_apis_v1alpha1_gateway_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_gateway_proto_rawDesc = "" +
@@ -541,19 +547,22 @@ const file_pkg_apis_v1alpha1_gateway_proto_rawDesc = "" +
 	"\x06egress\x18\x01 \x03(\v2\x1f.substrate.ateapi.v1.EgressRuleR\x06egress\"C\n" +
 	"\x11GetGatewayRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"1\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"m\n" +
 	"\x13ListGatewaysRequest\x12\x1a\n" +
-	"\batespace\x18\x01 \x01(\tR\batespace\"H\n" +
+	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x03 \x01(\tR\tpageToken\"p\n" +
 	"\x14ListGatewaysResponse\x120\n" +
-	"\bgateways\x18\x01 \x03(\v2\x14.ax.v1alpha1.GatewayR\bgateways\"F\n" +
+	"\bgateways\x18\x01 \x03(\v2\x14.ax.v1alpha1.GatewayR\bgateways\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"F\n" +
 	"\x14CreateGatewayRequest\x12.\n" +
 	"\agateway\x18\x01 \x01(\v2\x14.ax.v1alpha1.GatewayR\agateway\"F\n" +
 	"\x14UpdateGatewayRequest\x12.\n" +
 	"\agateway\x18\x01 \x01(\v2\x14.ax.v1alpha1.GatewayR\agateway\"F\n" +
 	"\x14DeleteGatewayRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x17\n" +
-	"\x15DeleteGatewayResponseB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\x04name\x18\x02 \x01(\tR\x04nameB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var (
 	file_pkg_apis_v1alpha1_gateway_proto_rawDescOnce sync.Once
@@ -567,25 +576,24 @@ func file_pkg_apis_v1alpha1_gateway_proto_rawDescGZIP() []byte {
 	return file_pkg_apis_v1alpha1_gateway_proto_rawDescData
 }
 
-var file_pkg_apis_v1alpha1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_pkg_apis_v1alpha1_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_pkg_apis_v1alpha1_gateway_proto_goTypes = []any{
-	(*GatewayRef)(nil),            // 0: ax.v1alpha1.GatewayRef
-	(*Gateway)(nil),               // 1: ax.v1alpha1.Gateway
-	(*GatewaySpec)(nil),           // 2: ax.v1alpha1.GatewaySpec
-	(*GetGatewayRequest)(nil),     // 3: ax.v1alpha1.GetGatewayRequest
-	(*ListGatewaysRequest)(nil),   // 4: ax.v1alpha1.ListGatewaysRequest
-	(*ListGatewaysResponse)(nil),  // 5: ax.v1alpha1.ListGatewaysResponse
-	(*CreateGatewayRequest)(nil),  // 6: ax.v1alpha1.CreateGatewayRequest
-	(*UpdateGatewayRequest)(nil),  // 7: ax.v1alpha1.UpdateGatewayRequest
-	(*DeleteGatewayRequest)(nil),  // 8: ax.v1alpha1.DeleteGatewayRequest
-	(*DeleteGatewayResponse)(nil), // 9: ax.v1alpha1.DeleteGatewayResponse
-	(*ObjectMeta)(nil),            // 10: ax.v1alpha1.ObjectMeta
-	(*v1.EgressRule)(nil),         // 11: substrate.ateapi.v1.EgressRule
+	(*GatewayRef)(nil),           // 0: ax.v1alpha1.GatewayRef
+	(*Gateway)(nil),              // 1: ax.v1alpha1.Gateway
+	(*GatewaySpec)(nil),          // 2: ax.v1alpha1.GatewaySpec
+	(*GetGatewayRequest)(nil),    // 3: ax.v1alpha1.GetGatewayRequest
+	(*ListGatewaysRequest)(nil),  // 4: ax.v1alpha1.ListGatewaysRequest
+	(*ListGatewaysResponse)(nil), // 5: ax.v1alpha1.ListGatewaysResponse
+	(*CreateGatewayRequest)(nil), // 6: ax.v1alpha1.CreateGatewayRequest
+	(*UpdateGatewayRequest)(nil), // 7: ax.v1alpha1.UpdateGatewayRequest
+	(*DeleteGatewayRequest)(nil), // 8: ax.v1alpha1.DeleteGatewayRequest
+	(*ObjectMeta)(nil),           // 9: ax.v1alpha1.ObjectMeta
+	(*v1.EgressRule)(nil),        // 10: substrate.ateapi.v1.EgressRule
 }
 var file_pkg_apis_v1alpha1_gateway_proto_depIdxs = []int32{
-	10, // 0: ax.v1alpha1.Gateway.metadata:type_name -> ax.v1alpha1.ObjectMeta
+	9,  // 0: ax.v1alpha1.Gateway.metadata:type_name -> ax.v1alpha1.ObjectMeta
 	2,  // 1: ax.v1alpha1.Gateway.spec:type_name -> ax.v1alpha1.GatewaySpec
-	11, // 2: ax.v1alpha1.GatewaySpec.egress:type_name -> substrate.ateapi.v1.EgressRule
+	10, // 2: ax.v1alpha1.GatewaySpec.egress:type_name -> substrate.ateapi.v1.EgressRule
 	1,  // 3: ax.v1alpha1.ListGatewaysResponse.gateways:type_name -> ax.v1alpha1.Gateway
 	1,  // 4: ax.v1alpha1.CreateGatewayRequest.gateway:type_name -> ax.v1alpha1.Gateway
 	1,  // 5: ax.v1alpha1.UpdateGatewayRequest.gateway:type_name -> ax.v1alpha1.Gateway
@@ -608,7 +616,7 @@ func file_pkg_apis_v1alpha1_gateway_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_apis_v1alpha1_gateway_proto_rawDesc), len(file_pkg_apis_v1alpha1_gateway_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

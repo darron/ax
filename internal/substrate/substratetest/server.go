@@ -26,7 +26,6 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -52,8 +51,7 @@ type Errors struct {
 type Server struct {
 	ateapipb.UnimplementedControlServer
 
-	client   *substrate.Client
-	endpoint string
+	client *substrate.Client
 
 	mu               sync.Mutex
 	atespaces        map[string]*ateapipb.Atespace
@@ -61,7 +59,6 @@ type Server struct {
 	actors           map[string]*ateapipb.Actor         // by atespace/name
 	egressPolicies   map[string]*ateapipb.EgressPolicy  // by the actor's atespace/name
 	tags             map[string]*ateapipb.Tag           // by atespace/name
-	workerIP         string                             // empty: resumed actors get no worker
 	errs             Errors
 	onDeleteActor    func()
 	deleteActorCalls int
@@ -69,7 +66,7 @@ type Server struct {
 }
 
 // NewServer starts a Server with nothing in it. It stops when the test ends.
-func NewServer(tb testing.TB, options ...grpc.ServerOption) *Server {
+func NewServer(tb testing.TB) *Server {
 	tb.Helper()
 	s := &Server{
 		atespaces:      make(map[string]*ateapipb.Atespace),
@@ -82,35 +79,22 @@ func NewServer(tb testing.TB, options ...grpc.ServerOption) *Server {
 	if err != nil {
 		tb.Fatalf("listen: %v", err)
 	}
-	grpcServer := grpc.NewServer(options...)
+	grpcServer := grpc.NewServer()
 	ateapipb.RegisterControlServer(grpcServer, s)
 	go func() { _ = grpcServer.Serve(lis) }()
 	tb.Cleanup(grpcServer.Stop)
-	c, err := substrate.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	c, err := substrate.NewClientWithOptions(substrate.ClientOptions{Target: lis.Addr().String(), Plaintext: true})
 	if err != nil {
 		tb.Fatalf("substrate client: %v", err)
 	}
 	tb.Cleanup(func() { _ = c.Close() })
 	s.client = c
-	s.endpoint = lis.Addr().String()
 	return s
 }
-
-// Endpoint returns the loopback test server address.
-func (s *Server) Endpoint() string { return s.endpoint }
 
 // Client returns a client connected to s.
 func (s *Server) Client() *substrate.Client {
 	return s.client
-}
-
-// SetWorkerIP sets the IP of the worker ResumeActor places actors on. Until it
-// is called, resumed actors have no worker, so a TaskReconciler sends no
-// workspace readiness probe; point it at a local httptest.Server to test one.
-func (s *Server) SetWorkerIP(ip string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.workerIP = ip
 }
 
 // SetErrors replaces the errors calls fail with.
@@ -213,6 +197,17 @@ func (s *Server) lookupActor(ref *ateapipb.ObjectRef) (*ateapipb.Actor, error) {
 	return actor, nil
 }
 
+func (s *Server) GetAtespace(_ context.Context, req *ateapipb.GetAtespaceRequest) (*ateapipb.Atespace, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name := req.GetAtespace().GetName()
+	atespace, ok := s.atespaces[name]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "atespace %s not found", name)
+	}
+	return proto.Clone(atespace).(*ateapipb.Atespace), nil
+}
+
 func (s *Server) CreateAtespace(_ context.Context, req *ateapipb.CreateAtespaceRequest) (*ateapipb.Atespace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -225,17 +220,6 @@ func (s *Server) CreateAtespace(_ context.Context, req *ateapipb.CreateAtespaceR
 	}
 	atespace := proto.Clone(req.GetAtespace()).(*ateapipb.Atespace)
 	s.atespaces[name] = atespace
-	return proto.Clone(atespace).(*ateapipb.Atespace), nil
-}
-
-func (s *Server) GetAtespace(_ context.Context, req *ateapipb.GetAtespaceRequest) (*ateapipb.Atespace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	name := req.GetAtespace().GetName()
-	atespace, ok := s.atespaces[name]
-	if !ok {
-		return nil, status.Errorf(codes.NotFound, "atespace %s not found", name)
-	}
 	return proto.Clone(atespace).(*ateapipb.Atespace), nil
 }
 
@@ -361,9 +345,6 @@ func (s *Server) ResumeActor(_ context.Context, req *ateapipb.ResumeActorRequest
 		return nil, err
 	}
 	actor.Status = &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_RUNNING}
-	if s.workerIP != "" {
-		actor.Status.WorkerAssignment = &ateapipb.WorkerAssignment{WorkerPod: "worker-pod-1", WorkerPodIps: []string{s.workerIP}}
-	}
 	return &ateapipb.ResumeActorResponse{Actor: proto.Clone(actor).(*ateapipb.Actor), Resumed: true}, nil
 }
 

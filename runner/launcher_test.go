@@ -27,16 +27,16 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-// launcherScript is a stand-in for an image's ax-harness: it copies every
-// launcher contract file into the output file, one per line, and counts its
-// runs in runs.
+// launcherScript is a stand-in for an image's ax-launcher: it copies every
+// launcher contract file and the session ID into the output file, one per
+// line, and counts its runs in runs.
 const launcherScript = `#!/bin/sh
 echo run >> "$(dirname "$0")/runs"
 {
   cat "$AX_GOAL_FILE"; echo
   cat "$AX_CONFIG_FILE"; echo
   cat "$AX_MCP_CONFIG_FILE"; echo
-  cat "$AX_SESSION_FILE"; echo
+  echo "$AX_SESSION_ID"
 } > "$AX_OUTPUT_FILE"
 `
 
@@ -45,7 +45,7 @@ echo run >> "$(dirname "$0")/runs"
 func withLauncher(t *testing.T, h *harness, goal string) string {
 	t.Helper()
 	dir := t.TempDir()
-	launcher := filepath.Join(dir, "ax-harness")
+	launcher := filepath.Join(dir, "ax-launcher")
 	if err := os.WriteFile(launcher, []byte(launcherScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,10 @@ func TestRun_StartsLauncherWithContractFiles(t *testing.T) {
 		t.Errorf("MCP config file = %q (%v), want the workspace's servers", lines[2], err)
 	}
 	if lines[3] != "s-1" {
-		t.Errorf("session file = %q, want s-1", lines[3])
+		t.Errorf("AX_SESSION_ID = %q, want s-1", lines[3])
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.RunDir, "session-id")); !os.IsNotExist(err) {
+		t.Errorf("session-id file exists in the run dir (err = %v), want the ID only in the environment", err)
 	}
 }
 
@@ -195,11 +198,15 @@ cat "$AX_GOAL_FILE" > "$AX_OUTPUT_FILE"
 }
 
 // When Config.RunDir is empty and DefaultRunDir (/run/ax) cannot be created by
-// a non-root user, the runner falls back to <TempDir>/ax-run.
+// a non-root user, the runner falls back to a unique temporary directory under
+// os.TempDir() instead of a predictable shared path.
 func TestRun_FallsBackWhenDefaultRunDirUnwritable(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can write to /run/ax")
 	}
+	tmpBase := t.TempDir()
+	t.Setenv("TMPDIR", tmpBase)
+
 	h := newHarness(t)
 	withLauncher(t, h, "non-root goal")
 	h.cfg.RunDir = ""
@@ -210,6 +217,19 @@ func TestRun_FallsBackWhenDefaultRunDirUnwritable(t *testing.T) {
 	out, err := os.ReadFile(filepath.Join(h.wsPath, ".ax", "output"))
 	if err != nil || !strings.HasPrefix(string(out), "non-root goal") {
 		t.Errorf("output = %q (%v), want non-root goal", out, err)
+	}
+	entries, err := os.ReadDir(tmpBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "ax-run-") && e.Name() != "ax-run" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected a unique ax-run-* directory under %s, got %v", tmpBase, entries)
 	}
 }
 

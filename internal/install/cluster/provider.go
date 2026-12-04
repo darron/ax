@@ -16,7 +16,11 @@
 // by `ax local` and provides the MVP Kind implementation.
 package cluster
 
-import "context"
+import (
+	"context"
+
+	"github.com/google/ax/internal/install/executil"
+)
 
 const (
 	// DefaultName is the default local cluster name (`ax local start`).
@@ -39,6 +43,14 @@ const (
 type UpOptions struct {
 	Name      string
 	NodeImage string
+	// Images are the image references that the cluster will pull. Up makes
+	// those on a loopback registry, such as localhost:5001/ax-server, pullable
+	// from LocalRegistry.
+	Images []string
+	// LocalRegistry is the registry, as "<host>:<port>", from which the
+	// cluster pulls the images of a loopback registry. The Kind provider
+	// serves it from the container on the host that has the name <host>.
+	LocalRegistry string
 }
 
 // Info describes a provisioned local cluster.
@@ -49,11 +61,13 @@ type Info struct {
 
 // Status describes the observed state of a local cluster and its layers.
 type Status struct {
-	Name            string
-	Backend         string
-	State           State
-	KubeContext     string
-	Nodes           []string
+	Name        string
+	Backend     string
+	State       State
+	KubeContext string
+	Nodes       []string
+	// Runtime is the container engine that runs the nodes; zero if there are none.
+	Runtime         executil.ContainerRuntime
 	SubstrateStatus string
 	AXStatus        string
 }

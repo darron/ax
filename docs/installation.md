@@ -119,11 +119,8 @@ cluster uses a different one.
 Create a WorkerPool using the pinned [WorkerPool guide](https://github.com/agent-substrate/substrate/blob/f86fde9dfb5424c8d16f613de80469bdbef06541/docs/reference/api-guide.md#1-workerpool-the-physical-capacity),
 with `spec.sandboxClasses: [{name: gvisor}]`, and wait for its worker pods to be
 ready. Installing the Substrate control plane alone does not create this pool.
-By default, AX leaves new actors' `workerSelector` empty, so this recipe does
-not restrict actor placement to this pool. Set the `--worker-selector=label=value`
-flag on `ax-server` to require a label on WorkerPools eligible for AX actors.
-The actor selector narrows the selector on its ActorTemplate; it does not select
-a sandbox class or atespace. Inspect the pools with:
+This recipe uses gVisor, but AX sets no `workerSelector`: it does not restrict
+selection to that sandbox class or to the task's atespace. Inspect the pools with:
 
 ```bash
 kubectl get workerpools -A
@@ -159,65 +156,35 @@ IMAGE_TAG="ax-${AX_REF:0:12}"
 make images CONTAINER_CLI=docker IMAGE_ARCH=amd64 \
   AX_IMAGE_REPO="$AX_IMAGE_REPO" IMAGE_TAG="$IMAGE_TAG" \
   AX_SERVER_IMAGE="$AX_IMAGE_REPO/ax-server:$IMAGE_TAG" \
-  AX_TASK_RUNNER_IMAGE="$AX_IMAGE_REPO/ax-task-runner:$IMAGE_TAG"
+  AX_RUNNER_IMAGE="$AX_IMAGE_REPO/ax-runner:$IMAGE_TAG"
 
 grep -Eq '^sha256:[0-9a-f]{64}$' bin/ax-server.digest
-grep -Eq '^sha256:[0-9a-f]{64}$' bin/ax-task-runner.digest
+grep -Eq '^sha256:[0-9a-f]{64}$' bin/ax-runner.digest
 AX_SERVER_DIGEST="$(cat bin/ax-server.digest)"
-AX_TASK_RUNNER_DIGEST="$(cat bin/ax-task-runner.digest)"
+AX_RUNNER_DIGEST="$(cat bin/ax-runner.digest)"
 export AX_SERVER_IMAGE="$AX_IMAGE_REPO/ax-server@$AX_SERVER_DIGEST"
-export AX_DEFAULT_TASK_IMAGE="$AX_IMAGE_REPO/ax-task-runner@$AX_TASK_RUNNER_DIGEST"
-cp bin/ax-server.digest bin/ax-task-runner.digest "$AX_INSTALL_DIR/"
-printf 'AX_REF=%s\nSUBSTRATE_REF=%s\nAX_SERVER_IMAGE=%s\nAX_DEFAULT_TASK_IMAGE=%s\n' \
-  "$AX_REF" "$SUBSTRATE_REF" "$AX_SERVER_IMAGE" "$AX_DEFAULT_TASK_IMAGE" \
+export AX_TASK_IMAGE="$AX_IMAGE_REPO/ax-runner@$AX_RUNNER_DIGEST"
+cp bin/ax-server.digest bin/ax-runner.digest "$AX_INSTALL_DIR/"
+printf 'AX_REF=%s\nSUBSTRATE_REF=%s\nAX_SERVER_IMAGE=%s\nAX_TASK_IMAGE=%s\n' \
+  "$AX_REF" "$SUBSTRATE_REF" "$AX_SERVER_IMAGE" "$AX_TASK_IMAGE" \
   > "$AX_INSTALL_DIR/source-and-images.txt"
 go list -m go.ate.dev/substrate github.com/agent-substrate/env \
   > "$AX_INSTALL_DIR/modules.txt"
 ```
 
 Stop if either digest check fails. Use the registry digests recorded by
-`make images`, not local image IDs or mutable tags. The server uses
-`AX_DEFAULT_TASK_IMAGE` for tasks that omit `spec.profile.image`. An explicit task image
-overrides it: replace private image references in any adapted examples with your
-own runner digest ([#424](https://github.com/google/ax/issues/424)).
-
-Operators can optionally configure all three of `AX_GUEST_CAPABILITIES_IMAGE`,
-`AX_GUEST_CAPABILITIES` (for example `CHOWN,FOWNER`) and
-`AX_GUEST_CAPABILITIES_LAUNCHER_SHA256`. The image must be digest-pinned and the
-launcher hash must be 64 lowercase hexadecimal characters; an incomplete or
-malformed configuration fails startup. Upgrade the server and supply the hash
-before allowing ordinary tasks to select the SDK image.
-
-Extra capabilities require both the exact configured image and the trusted SDK
-command: `/bin/sh -c <launcher> sbx-ax-sandboxd <token-sha256>`. The launcher's
-exact bytes must match the configured hash, and the token digest must be 64
-lowercase hexadecimal characters. Selecting that image with arbitrary commands
-never grants the extra capabilities. Tasks with caller-supplied environment
-variables or a workspace binding are also excluded: both can execute code before
-the trusted launcher drops UID. The SDK gateway supplies neither. Runner-volume mode also keeps baseline
-capabilities because it replaces the template command with a separate runner.
-AX CreateTask must remain on the operator-only network path: launcher matching
-is not caller authentication, and the guest debug service retains its existing
-runner execution behavior. The added capabilities apply to the entire SDK
-guest container, including its existing debug/exec processes; they are not
-limited to the daemon process and do not change host Pod privileges. Generic profiles and workspace setup actors
-always retain baseline capabilities; user-managed `ateTemplate` references and
-host Pods are unchanged. Leaving all three settings unset keeps baseline behavior.
-
-Workspaces previously prewarmed with image-selected extra capabilities get a
-new baseline template name and therefore a new snapshot tag. The first use
-reruns workspace setup and builds a fresh snapshot; setup must be compatible
-with baseline capabilities. Existing completed tags are neither deleted nor
-repointed by this upgrade and remain subject to the normal workspace UID-scoped
-cleanup. Budget for the cold setup before admitting new work.
+`make images`, not local image IDs or mutable tags. Every Task must set
+`spec.profile.image` (or `spec.profile.ateTemplate.name`); the server rejects a
+Task without one. Use `AX_TASK_IMAGE` there, and replace private image
+references in any adapted examples with your own runner digest
+([#424](https://github.com/google/ax/issues/424)).
 
 ## 3. Render and deploy the control plane
 
-Render both image references into a saved copy of the production manifest:
+Render the server image reference into a saved copy of the production manifest:
 
 ```bash
 sed -e "s|\${AX_SERVER_IMAGE}|$AX_SERVER_IMAGE|g" \
-  -e "s|\${AX_DEFAULT_TASK_IMAGE}|$AX_DEFAULT_TASK_IMAGE|g" \
   deploy/ax-server.yaml > "$AX_INSTALL_DIR/ax-server.yaml"
 ```
 
@@ -271,7 +238,7 @@ remove it.
 
 Control-plane rollout alone does not verify a sandbox. This task exercises the
 runner and guest exec without requiring a Workspace, Model, or model API key.
-It omits `spec.profile.image` to check the server's configured default:
+It runs the `ax-runner` image you built:
 
 ```bash
 AX_CHECK_TASK="ax-install-$(date +%s)"
@@ -283,6 +250,8 @@ metadata:
   atespace: default
 spec:
   debug: true
+  profile:
+    image: ${AX_TASK_IMAGE}
   commands: ["sleep", "infinity"]
 EOF
 "$AX_BIN" --context "$AX_CONTEXT" -n ax-system apply -f "$AX_INSTALL_DIR/task.yaml"
@@ -291,15 +260,15 @@ EOF
 
 A newly created task should be `Suspended`. In the server log, confirm the
 `reconciling task` entry for this task has an `image` matching
-`$AX_DEFAULT_TASK_IMAGE`. If creation fails or conditions report
-`TemplateCreationFailed`, diagnose the error before proceeding:
+`$AX_TASK_IMAGE`. If creation fails, diagnose the error before proceeding:
 
 ```bash
 kubectl --context "$AX_CONTEXT" -n ax-system logs deployment/ax-server --since=10m
 ```
 
-To recreate a `Suspended` or `Failed` check task, delete it before applying it
-again; those tasks are immutable. Once creation succeeds, resume it:
+A failed creation leaves no task. To recreate a `Suspended` check task, delete
+it before applying it again; tasks are immutable. Once creation succeeds,
+resume it:
 
 ```bash
 "$AX_BIN" --context "$AX_CONTEXT" -n ax-system resume task "$AX_CHECK_TASK"
@@ -307,7 +276,7 @@ again; those tasks are immutable. Once creation succeeds, resume it:
 ```
 
 Continue when the task is `Running` with `Ready=True`. Substrate first waits for
-the runner's wakeup probe; a failure can produce `ActorResumeFailed`. Check the
+the runner's wakeup probe; a failure makes `resume` fail. Check the
 reported error, worker capacity, image pulls, snapshot storage, and worker logs,
 then retry `resume` after fixing the cause.
 

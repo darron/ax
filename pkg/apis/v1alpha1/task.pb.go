@@ -21,10 +21,8 @@
 package v1alpha1
 
 import (
-	status "google.golang.org/genproto/googleapis/rpc/status"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
-	durationpb "google.golang.org/protobuf/types/known/durationpb"
 	structpb "google.golang.org/protobuf/types/known/structpb"
 	reflect "reflect"
 	sync "sync"
@@ -38,46 +36,43 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// TaskState is where a task is in its lifecycle. It is the state of the task's
+// actor on Agent Substrate, with the same names and numbers as Substrate's
+// ActorState; it is read from the actor and never stored.
 type TaskState int32
 
 const (
-	TaskState_TASK_STATE_UNSPECIFIED     TaskState = 0
-	TaskState_TASK_STATE_IDLE            TaskState = 1
-	TaskState_TASK_STATE_WORKING         TaskState = 2
-	TaskState_TASK_STATE_REQUIRES_ACTION TaskState = 3
-	TaskState_TASK_STATE_COMPLETED       TaskState = 4
-	TaskState_TASK_STATE_FAILED          TaskState = 5
-	TaskState_TASK_STATE_CANCELLED       TaskState = 6
-	TaskState_TASK_STATE_QUEUED          TaskState = 7
-	TaskState_TASK_STATE_SUSPENDED       TaskState = 8
-	TaskState_TASK_STATE_SUSPENDING      TaskState = 9
+	TaskState_TASK_STATE_UNSPECIFIED TaskState = 0
+	TaskState_TASK_STATE_RESUMING    TaskState = 1
+	TaskState_TASK_STATE_RUNNING     TaskState = 2
+	TaskState_TASK_STATE_SUSPENDING  TaskState = 3
+	TaskState_TASK_STATE_SUSPENDED   TaskState = 4
+	TaskState_TASK_STATE_CRASHED     TaskState = 5
+	TaskState_TASK_STATE_DELETING    TaskState = 6
+	TaskState_TASK_STATE_REVERTING   TaskState = 7
 )
 
 // Enum value maps for TaskState.
 var (
 	TaskState_name = map[int32]string{
 		0: "TASK_STATE_UNSPECIFIED",
-		1: "TASK_STATE_IDLE",
-		2: "TASK_STATE_WORKING",
-		3: "TASK_STATE_REQUIRES_ACTION",
-		4: "TASK_STATE_COMPLETED",
-		5: "TASK_STATE_FAILED",
-		6: "TASK_STATE_CANCELLED",
-		7: "TASK_STATE_QUEUED",
-		8: "TASK_STATE_SUSPENDED",
-		9: "TASK_STATE_SUSPENDING",
+		1: "TASK_STATE_RESUMING",
+		2: "TASK_STATE_RUNNING",
+		3: "TASK_STATE_SUSPENDING",
+		4: "TASK_STATE_SUSPENDED",
+		5: "TASK_STATE_CRASHED",
+		6: "TASK_STATE_DELETING",
+		7: "TASK_STATE_REVERTING",
 	}
 	TaskState_value = map[string]int32{
-		"TASK_STATE_UNSPECIFIED":     0,
-		"TASK_STATE_IDLE":            1,
-		"TASK_STATE_WORKING":         2,
-		"TASK_STATE_REQUIRES_ACTION": 3,
-		"TASK_STATE_COMPLETED":       4,
-		"TASK_STATE_FAILED":          5,
-		"TASK_STATE_CANCELLED":       6,
-		"TASK_STATE_QUEUED":          7,
-		"TASK_STATE_SUSPENDED":       8,
-		"TASK_STATE_SUSPENDING":      9,
+		"TASK_STATE_UNSPECIFIED": 0,
+		"TASK_STATE_RESUMING":    1,
+		"TASK_STATE_RUNNING":     2,
+		"TASK_STATE_SUSPENDING":  3,
+		"TASK_STATE_SUSPENDED":   4,
+		"TASK_STATE_CRASHED":     5,
+		"TASK_STATE_DELETING":    6,
+		"TASK_STATE_REVERTING":   7,
 	}
 )
 
@@ -108,114 +103,18 @@ func (TaskState) EnumDescriptor() ([]byte, []int) {
 	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{0}
 }
 
-type TaskResult int32
-
-const (
-	TaskResult_TASK_RESULT_UNSPECIFIED TaskResult = 0
-	TaskResult_TASK_RESULT_SUCCEEDED   TaskResult = 1
-	TaskResult_TASK_RESULT_FAILED      TaskResult = 2
-	TaskResult_TASK_RESULT_CANCELLED   TaskResult = 3
-)
-
-// Enum value maps for TaskResult.
-var (
-	TaskResult_name = map[int32]string{
-		0: "TASK_RESULT_UNSPECIFIED",
-		1: "TASK_RESULT_SUCCEEDED",
-		2: "TASK_RESULT_FAILED",
-		3: "TASK_RESULT_CANCELLED",
-	}
-	TaskResult_value = map[string]int32{
-		"TASK_RESULT_UNSPECIFIED": 0,
-		"TASK_RESULT_SUCCEEDED":   1,
-		"TASK_RESULT_FAILED":      2,
-		"TASK_RESULT_CANCELLED":   3,
-	}
-)
-
-func (x TaskResult) Enum() *TaskResult {
-	p := new(TaskResult)
-	*p = x
-	return p
-}
-
-func (x TaskResult) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (TaskResult) Descriptor() protoreflect.EnumDescriptor {
-	return file_pkg_apis_v1alpha1_task_proto_enumTypes[1].Descriptor()
-}
-
-func (TaskResult) Type() protoreflect.EnumType {
-	return &file_pkg_apis_v1alpha1_task_proto_enumTypes[1]
-}
-
-func (x TaskResult) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use TaskResult.Descriptor instead.
-func (TaskResult) EnumDescriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{1}
-}
-
-type TaskStatusReason int32
-
-const (
-	TaskStatusReason_TASK_STATUS_REASON_UNSPECIFIED         TaskStatusReason = 0
-	TaskStatusReason_TASK_STATUS_REASON_PROVISIONING_FAILED TaskStatusReason = 1
-	TaskStatusReason_TASK_STATUS_REASON_SANDBOX_CRASHED     TaskStatusReason = 2
-)
-
-// Enum value maps for TaskStatusReason.
-var (
-	TaskStatusReason_name = map[int32]string{
-		0: "TASK_STATUS_REASON_UNSPECIFIED",
-		1: "TASK_STATUS_REASON_PROVISIONING_FAILED",
-		2: "TASK_STATUS_REASON_SANDBOX_CRASHED",
-	}
-	TaskStatusReason_value = map[string]int32{
-		"TASK_STATUS_REASON_UNSPECIFIED":         0,
-		"TASK_STATUS_REASON_PROVISIONING_FAILED": 1,
-		"TASK_STATUS_REASON_SANDBOX_CRASHED":     2,
-	}
-)
-
-func (x TaskStatusReason) Enum() *TaskStatusReason {
-	p := new(TaskStatusReason)
-	*p = x
-	return p
-}
-
-func (x TaskStatusReason) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (TaskStatusReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_pkg_apis_v1alpha1_task_proto_enumTypes[2].Descriptor()
-}
-
-func (TaskStatusReason) Type() protoreflect.EnumType {
-	return &file_pkg_apis_v1alpha1_task_proto_enumTypes[2]
-}
-
-func (x TaskStatusReason) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use TaskStatusReason.Descriptor instead.
-func (TaskStatusReason) EnumDescriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{2}
-}
-
 type Task struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ApiVersion    string                 `protobuf:"bytes,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
-	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
-	Metadata      *ObjectMeta            `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	Spec          *TaskSpec              `protobuf:"bytes,4,opt,name=spec,proto3" json:"spec,omitempty"`
-	Status        *TaskStatus            `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	ApiVersion string                 `protobuf:"bytes,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
+	Kind       string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	// +k8s:required
+	Metadata *ObjectMeta `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	// +k8s:optional
+	Spec *TaskSpec `protobuf:"bytes,4,opt,name=spec,proto3" json:"spec,omitempty"`
+	// Set by the server; ignored on input.
+	//
+	// +k8s:optional
+	Status        *TaskStatus `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -287,19 +186,22 @@ func (x *Task) GetStatus() *TaskStatus {
 
 type TaskSpec struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Optional compute profile (image, resources, ate_template) for this
-	// task's sandbox.
+	// Compute profile (image, resources, ate_template) for this task's sandbox.
+	// There is no server-wide default image, so the task must get one from here
+	// or from its bound Workspace.
 	//
 	// Precedence is whole-profile, never field-merged with WorkspaceSpec.profile:
 	//   - If omitted (or empty), the task uses the bound Workspace's
-	//     spec.profile when set (hitting its pre-warmed workspace snapshot), or
-	//     server defaults otherwise.
-	//   - If set (any field populated), TaskSpec.profile is used as-is and
-	//     WorkspaceSpec.profile is ignored; any unset fields within
-	//     TaskSpec.profile fall back to server defaults (not WorkspaceSpec.profile).
-	//     When this differs from WorkspaceSpec.profile, the task cold-boots and
-	//     runs workspace setup in its own compute profile instead of starting
-	//     from the pre-warmed snapshot.
+	//     spec.profile (hitting its pre-warmed workspace snapshot). The task is
+	//     rejected if it binds no Workspace or its Workspace has no profile.
+	//   - If set (any field populated), it must set image or ate_template.name
+	//     and is used as-is; WorkspaceSpec.profile is ignored and unset resource
+	//     limits fall back to server defaults. When it differs from
+	//     WorkspaceSpec.profile, the task cold-boots and runs workspace setup in
+	//     its own compute profile instead of starting from the pre-warmed
+	//     snapshot.
+	//
+	// +k8s:optional
 	Profile *Profile `protobuf:"bytes,1,opt,name=profile,proto3" json:"profile,omitempty"`
 	// Command argv; if empty, runs the resolved image's ENTRYPOINT + CMD in its WORKDIR.
 	Commands []string `protobuf:"bytes,2,rep,name=commands,proto3" json:"commands,omitempty"`
@@ -309,6 +211,8 @@ type TaskSpec struct {
 	// /workspace unless the binding sets a path, and that path is the task
 	// command's working directory. A task without a workspace gets an empty
 	// working directory at /workspace.
+	//
+	// +k8s:optional
 	Workspace *WorkspaceRef `protobuf:"bytes,4,opt,name=workspace,proto3" json:"workspace,omitempty"`
 	// debug enables the in-container guest services (process execution and file
 	// access) that back `ax ssh`. Off by default.
@@ -319,20 +223,23 @@ type TaskSpec struct {
 	// object within 16 KiB; it does not validate or interpret it.
 	// It is stored in plain text and shown by `ax get task`, so it must not
 	// hold secrets.
+	//
+	// +k8s:optional
+	// +k8s:customValidation # at most 16 KiB as JSON
 	Config *structpb.Struct `protobuf:"bytes,6,opt,name=config,proto3" json:"config,omitempty"`
 	// Optional natural-language task goal.
 	Goal *Goal `protobuf:"bytes,7,opt,name=goal,proto3" json:"goal,omitempty"`
-	// Retries after a failed exit, sandbox crash, or lost runner.
-	Retry *RetryConfig `protobuf:"bytes,8,opt,name=retry,proto3" json:"retry,omitempty"`
 	// gateway binds the Gateway whose rules allow the task's external network
 	// traffic. Rules are copied onto the actor when the task is created (later
 	// edits or deletes of the gateway don't change existing tasks, and binding a
 	// missing gateway fails). A task without a Gateway has no external network
 	// access.
-	Gateway *GatewayRef `protobuf:"bytes,9,opt,name=gateway,proto3" json:"gateway,omitempty"`
+	//
+	// +k8s:optional
+	Gateway *GatewayRef `protobuf:"bytes,8,opt,name=gateway,proto3" json:"gateway,omitempty"`
 	// Logical multi-turn session / conversation thread ID. Defaults to
 	// metadata.uid on CreateTask if unset.
-	SessionId     string `protobuf:"bytes,10,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SessionId     string `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -416,13 +323,6 @@ func (x *TaskSpec) GetGoal() *Goal {
 	return nil
 }
 
-func (x *TaskSpec) GetRetry() *RetryConfig {
-	if x != nil {
-		return x.Retry
-	}
-	return nil
-}
-
 func (x *TaskSpec) GetGateway() *GatewayRef {
 	if x != nil {
 		return x.Gateway
@@ -489,78 +389,6 @@ func (x *EnvVar) GetValue() string {
 	return ""
 }
 
-type RetryConfig struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Retries per turn (attempt runs 1 … max_retries + 1).
-	MaxRetries int32 `protobuf:"varint,1,opt,name=max_retries,json=maxRetries,proto3" json:"max_retries,omitempty"`
-	// Delay before the first retry. Default 0 (retry immediately).
-	InitialBackoff *durationpb.Duration `protobuf:"bytes,2,opt,name=initial_backoff,json=initialBackoff,proto3" json:"initial_backoff,omitempty"`
-	// Cap on retry delay. Default 5m.
-	MaxBackoff *durationpb.Duration `protobuf:"bytes,3,opt,name=max_backoff,json=maxBackoff,proto3" json:"max_backoff,omitempty"`
-	// Multiplier applied after each retry (must be >= 1.0 when set).
-	BackoffMultiplier float64 `protobuf:"fixed64,4,opt,name=backoff_multiplier,json=backoffMultiplier,proto3" json:"backoff_multiplier,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
-}
-
-func (x *RetryConfig) Reset() {
-	*x = RetryConfig{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[3]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RetryConfig) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RetryConfig) ProtoMessage() {}
-
-func (x *RetryConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[3]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RetryConfig.ProtoReflect.Descriptor instead.
-func (*RetryConfig) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{3}
-}
-
-func (x *RetryConfig) GetMaxRetries() int32 {
-	if x != nil {
-		return x.MaxRetries
-	}
-	return 0
-}
-
-func (x *RetryConfig) GetInitialBackoff() *durationpb.Duration {
-	if x != nil {
-		return x.InitialBackoff
-	}
-	return nil
-}
-
-func (x *RetryConfig) GetMaxBackoff() *durationpb.Duration {
-	if x != nil {
-		return x.MaxBackoff
-	}
-	return nil
-}
-
-func (x *RetryConfig) GetBackoffMultiplier() float64 {
-	if x != nil {
-		return x.BackoffMultiplier
-	}
-	return 0
-}
-
 type Goal struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Goal as natural language.
@@ -571,7 +399,7 @@ type Goal struct {
 
 func (x *Goal) Reset() {
 	*x = Goal{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[4]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -583,7 +411,7 @@ func (x *Goal) String() string {
 func (*Goal) ProtoMessage() {}
 
 func (x *Goal) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[4]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -596,7 +424,7 @@ func (x *Goal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Goal.ProtoReflect.Descriptor instead.
 func (*Goal) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{4}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *Goal) GetText() string {
@@ -606,157 +434,26 @@ func (x *Goal) GetText() string {
 	return ""
 }
 
-type TaskOutcome struct {
-	state    protoimpl.MessageState `protogen:"open.v1"`
-	Result   TaskResult             `protobuf:"varint,1,opt,name=result,proto3,enum=ax.v1alpha1.TaskResult" json:"result,omitempty"`
-	Status   *status.Status         `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
-	ExitCode int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
-	// Unstructured task output from $AX_OUTPUT_FILE (/workspace/.ax/output) or
-	// automatic stdout/stderr tail fallback (capped at 64 KiB).
-	Output        string `protobuf:"bytes,4,opt,name=output,proto3" json:"output,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *TaskOutcome) Reset() {
-	*x = TaskOutcome{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[5]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *TaskOutcome) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*TaskOutcome) ProtoMessage() {}
-
-func (x *TaskOutcome) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[5]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use TaskOutcome.ProtoReflect.Descriptor instead.
-func (*TaskOutcome) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{5}
-}
-
-func (x *TaskOutcome) GetResult() TaskResult {
-	if x != nil {
-		return x.Result
-	}
-	return TaskResult_TASK_RESULT_UNSPECIFIED
-}
-
-func (x *TaskOutcome) GetStatus() *status.Status {
-	if x != nil {
-		return x.Status
-	}
-	return nil
-}
-
-func (x *TaskOutcome) GetExitCode() int32 {
-	if x != nil {
-		return x.ExitCode
-	}
-	return 0
-}
-
-func (x *TaskOutcome) GetOutput() string {
-	if x != nil {
-		return x.Output
-	}
-	return ""
-}
-
-type TaskStatusDetail struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Reason        TaskStatusReason       `protobuf:"varint,1,opt,name=reason,proto3,enum=ax.v1alpha1.TaskStatusReason" json:"reason,omitempty"`
-	Detail        string                 `protobuf:"bytes,2,opt,name=detail,proto3" json:"detail,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *TaskStatusDetail) Reset() {
-	*x = TaskStatusDetail{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[6]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *TaskStatusDetail) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*TaskStatusDetail) ProtoMessage() {}
-
-func (x *TaskStatusDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[6]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use TaskStatusDetail.ProtoReflect.Descriptor instead.
-func (*TaskStatusDetail) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{6}
-}
-
-func (x *TaskStatusDetail) GetReason() TaskStatusReason {
-	if x != nil {
-		return x.Reason
-	}
-	return TaskStatusReason_TASK_STATUS_REASON_UNSPECIFIED
-}
-
-func (x *TaskStatusDetail) GetDetail() string {
-	if x != nil {
-		return x.Detail
-	}
-	return ""
-}
-
 type TaskStatus struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Actor string                 `protobuf:"bytes,1,opt,name=actor,proto3" json:"actor,omitempty"`
 	// actor_uid is the current actor's Substrate UID (ate.actor.uid in telemetry).
 	// Read from Substrate, never stored; empty when the actor cannot be read.
-	ActorUid     string            `protobuf:"bytes,2,opt,name=actor_uid,json=actorUid,proto3" json:"actor_uid,omitempty"`
-	AteTemplate  *ObjectRef        `protobuf:"bytes,3,opt,name=ate_template,json=ateTemplate,proto3" json:"ate_template,omitempty"`
-	Conditions   []*Condition      `protobuf:"bytes,4,rep,name=conditions,proto3" json:"conditions,omitempty"`
-	State        TaskState         `protobuf:"varint,5,opt,name=state,proto3,enum=ax.v1alpha1.TaskState" json:"state,omitempty"`
-	StatusDetail *TaskStatusDetail `protobuf:"bytes,6,opt,name=status_detail,json=statusDetail,proto3" json:"status_detail,omitempty"`
-	Outcome      *TaskOutcome      `protobuf:"bytes,7,opt,name=outcome,proto3" json:"outcome,omitempty"`
-	// 1-based execution attempt counter (1 … spec.retry.max_retries + 1).
-	// Starts at 1 on CreateTask; increments (+1) only when a failure consumes a
-	// retry (non-zero command exit, sandbox crash, or lost runner).
-	Attempt int32 `protobuf:"varint,8,opt,name=attempt,proto3" json:"attempt,omitempty"`
-	// Monotonic task revision.
-	Generation int64 `protobuf:"varint,9,opt,name=generation,proto3" json:"generation,omitempty"`
+	ActorUid string `protobuf:"bytes,2,opt,name=actor_uid,json=actorUid,proto3" json:"actor_uid,omitempty"`
+	// +k8s:optional
+	AteTemplate *ObjectRef   `protobuf:"bytes,3,opt,name=ate_template,json=ateTemplate,proto3" json:"ate_template,omitempty"`
+	Conditions  []*Condition `protobuf:"bytes,4,rep,name=conditions,proto3" json:"conditions,omitempty"`
+	State       TaskState    `protobuf:"varint,5,opt,name=state,proto3,enum=ax.v1alpha1.TaskState" json:"state,omitempty"`
 	// Effective command argv executed by each run: spec.commands if set,
 	// otherwise the image's ENTRYPOINT + CMD.
-	ResolvedArgv []string `protobuf:"bytes,10,rep,name=resolved_argv,json=resolvedArgv,proto3" json:"resolved_argv,omitempty"`
-	// Summary of the previous attempt's failure, provided as context on retry.
-	PreviousFailure string `protobuf:"bytes,11,opt,name=previous_failure,json=previousFailure,proto3" json:"previous_failure,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	ResolvedArgv  []string `protobuf:"bytes,6,rep,name=resolved_argv,json=resolvedArgv,proto3" json:"resolved_argv,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TaskStatus) Reset() {
 	*x = TaskStatus{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[7]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -768,7 +465,7 @@ func (x *TaskStatus) String() string {
 func (*TaskStatus) ProtoMessage() {}
 
 func (x *TaskStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[7]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -781,7 +478,7 @@ func (x *TaskStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskStatus.ProtoReflect.Descriptor instead.
 func (*TaskStatus) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{7}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *TaskStatus) GetActor() string {
@@ -819,46 +516,11 @@ func (x *TaskStatus) GetState() TaskState {
 	return TaskState_TASK_STATE_UNSPECIFIED
 }
 
-func (x *TaskStatus) GetStatusDetail() *TaskStatusDetail {
-	if x != nil {
-		return x.StatusDetail
-	}
-	return nil
-}
-
-func (x *TaskStatus) GetOutcome() *TaskOutcome {
-	if x != nil {
-		return x.Outcome
-	}
-	return nil
-}
-
-func (x *TaskStatus) GetAttempt() int32 {
-	if x != nil {
-		return x.Attempt
-	}
-	return 0
-}
-
-func (x *TaskStatus) GetGeneration() int64 {
-	if x != nil {
-		return x.Generation
-	}
-	return 0
-}
-
 func (x *TaskStatus) GetResolvedArgv() []string {
 	if x != nil {
 		return x.ResolvedArgv
 	}
 	return nil
-}
-
-func (x *TaskStatus) GetPreviousFailure() string {
-	if x != nil {
-		return x.PreviousFailure
-	}
-	return ""
 }
 
 // Tasks
@@ -872,7 +534,7 @@ type GetTaskRequest struct {
 
 func (x *GetTaskRequest) Reset() {
 	*x = GetTaskRequest{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[8]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -884,7 +546,7 @@ func (x *GetTaskRequest) String() string {
 func (*GetTaskRequest) ProtoMessage() {}
 
 func (x *GetTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[8]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -897,7 +559,7 @@ func (x *GetTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTaskRequest.ProtoReflect.Descriptor instead.
 func (*GetTaskRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{8}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *GetTaskRequest) GetAtespace() string {
@@ -915,17 +577,24 @@ func (x *GetTaskRequest) GetName() string {
 }
 
 type ListTasksRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Atespace      string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
-	Limit         int64                  `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
-	Offset        int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Atespace string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	// Maximum number of tasks to return; the server may return fewer. If unset,
+	// at most 50 are returned. Values above 1000 are coerced to 1000.
+	//
+	// +k8s:optional
+	// +k8s:minimum=1
+	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// Page token from a previous ListTasks response. Leave empty for the first
+	// page.
+	PageToken     string `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ListTasksRequest) Reset() {
 	*x = ListTasksRequest{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[9]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -937,7 +606,7 @@ func (x *ListTasksRequest) String() string {
 func (*ListTasksRequest) ProtoMessage() {}
 
 func (x *ListTasksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[9]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -950,7 +619,7 @@ func (x *ListTasksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTasksRequest.ProtoReflect.Descriptor instead.
 func (*ListTasksRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{9}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ListTasksRequest) GetAtespace() string {
@@ -960,30 +629,32 @@ func (x *ListTasksRequest) GetAtespace() string {
 	return ""
 }
 
-func (x *ListTasksRequest) GetLimit() int64 {
+func (x *ListTasksRequest) GetPageSize() int32 {
 	if x != nil {
-		return x.Limit
+		return x.PageSize
 	}
 	return 0
 }
 
-func (x *ListTasksRequest) GetOffset() int64 {
+func (x *ListTasksRequest) GetPageToken() string {
 	if x != nil {
-		return x.Offset
+		return x.PageToken
 	}
-	return 0
+	return ""
 }
 
 type ListTasksResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Tasks         []*Task                `protobuf:"bytes,1,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Tasks []*Task                `protobuf:"bytes,1,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	// Token for the next page. Empty if this is the last page.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ListTasksResponse) Reset() {
 	*x = ListTasksResponse{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[10]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -995,7 +666,7 @@ func (x *ListTasksResponse) String() string {
 func (*ListTasksResponse) ProtoMessage() {}
 
 func (x *ListTasksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[10]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1008,7 +679,7 @@ func (x *ListTasksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTasksResponse.ProtoReflect.Descriptor instead.
 func (*ListTasksResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{10}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ListTasksResponse) GetTasks() []*Task {
@@ -1018,16 +689,25 @@ func (x *ListTasksResponse) GetTasks() []*Task {
 	return nil
 }
 
+func (x *ListTasksResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
 type CreateTaskRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Task          *Task                  `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	// +k8s:customValidation # name not reserved for setup actors; a profile, or a workspace to take it from; encoded size
+	Task          *Task `protobuf:"bytes,1,opt,name=task,proto3" json:"task,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateTaskRequest) Reset() {
 	*x = CreateTaskRequest{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[11]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1039,7 +719,7 @@ func (x *CreateTaskRequest) String() string {
 func (*CreateTaskRequest) ProtoMessage() {}
 
 func (x *CreateTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[11]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1052,7 +732,7 @@ func (x *CreateTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateTaskRequest.ProtoReflect.Descriptor instead.
 func (*CreateTaskRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{11}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CreateTaskRequest) GetTask() *Task {
@@ -1072,7 +752,7 @@ type DeleteTaskRequest struct {
 
 func (x *DeleteTaskRequest) Reset() {
 	*x = DeleteTaskRequest{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[12]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1084,7 +764,7 @@ func (x *DeleteTaskRequest) String() string {
 func (*DeleteTaskRequest) ProtoMessage() {}
 
 func (x *DeleteTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[12]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1097,7 +777,7 @@ func (x *DeleteTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteTaskRequest.ProtoReflect.Descriptor instead.
 func (*DeleteTaskRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{12}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *DeleteTaskRequest) GetAtespace() string {
@@ -1114,42 +794,6 @@ func (x *DeleteTaskRequest) GetName() string {
 	return ""
 }
 
-type DeleteTaskResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *DeleteTaskResponse) Reset() {
-	*x = DeleteTaskResponse{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[13]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DeleteTaskResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DeleteTaskResponse) ProtoMessage() {}
-
-func (x *DeleteTaskResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[13]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DeleteTaskResponse.ProtoReflect.Descriptor instead.
-func (*DeleteTaskResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{13}
-}
-
 type SuspendTaskRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Atespace      string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
@@ -1160,7 +804,7 @@ type SuspendTaskRequest struct {
 
 func (x *SuspendTaskRequest) Reset() {
 	*x = SuspendTaskRequest{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[14]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1172,7 +816,7 @@ func (x *SuspendTaskRequest) String() string {
 func (*SuspendTaskRequest) ProtoMessage() {}
 
 func (x *SuspendTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[14]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1185,7 +829,7 @@ func (x *SuspendTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SuspendTaskRequest.ProtoReflect.Descriptor instead.
 func (*SuspendTaskRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{14}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *SuspendTaskRequest) GetAtespace() string {
@@ -1212,7 +856,7 @@ type ResumeTaskRequest struct {
 
 func (x *ResumeTaskRequest) Reset() {
 	*x = ResumeTaskRequest{}
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[15]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1224,7 +868,7 @@ func (x *ResumeTaskRequest) String() string {
 func (*ResumeTaskRequest) ProtoMessage() {}
 
 func (x *ResumeTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[15]
+	mi := &file_pkg_apis_v1alpha1_task_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1237,7 +881,7 @@ func (x *ResumeTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeTaskRequest.ProtoReflect.Descriptor instead.
 func (*ResumeTaskRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{15}
+	return file_pkg_apis_v1alpha1_task_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ResumeTaskRequest) GetAtespace() string {
@@ -1258,14 +902,14 @@ var File_pkg_apis_v1alpha1_task_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_task_proto_rawDesc = "" +
 	"\n" +
-	"\x1cpkg/apis/v1alpha1/task.proto\x12\vax.v1alpha1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x17google/rpc/status.proto\x1a\x1epkg/apis/v1alpha1/common.proto\x1a\x1fpkg/apis/v1alpha1/gateway.proto\x1a!pkg/apis/v1alpha1/workspace.proto\"\xcc\x01\n" +
+	"\x1cpkg/apis/v1alpha1/task.proto\x12\vax.v1alpha1\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1epkg/apis/v1alpha1/common.proto\x1a\x1fpkg/apis/v1alpha1/gateway.proto\x1a!pkg/apis/v1alpha1/workspace.proto\"\xcc\x01\n" +
 	"\x04Task\x12\x1f\n" +
 	"\vapi_version\x18\x01 \x01(\tR\n" +
 	"apiVersion\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x123\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x17.ax.v1alpha1.ObjectMetaR\bmetadata\x12)\n" +
 	"\x04spec\x18\x04 \x01(\v2\x15.ax.v1alpha1.TaskSpecR\x04spec\x12/\n" +
-	"\x06status\x18\x05 \x01(\v2\x17.ax.v1alpha1.TaskStatusR\x06status\"\xa6\x03\n" +
+	"\x06status\x18\x05 \x01(\v2\x17.ax.v1alpha1.TaskStatusR\x06status\"\xf6\x02\n" +
 	"\bTaskSpec\x12.\n" +
 	"\aprofile\x18\x01 \x01(\v2\x14.ax.v1alpha1.ProfileR\aprofile\x12\x1a\n" +
 	"\bcommands\x18\x02 \x03(\tR\bcommands\x12%\n" +
@@ -1273,32 +917,15 @@ const file_pkg_apis_v1alpha1_task_proto_rawDesc = "" +
 	"\tworkspace\x18\x04 \x01(\v2\x19.ax.v1alpha1.WorkspaceRefR\tworkspace\x12\x14\n" +
 	"\x05debug\x18\x05 \x01(\bR\x05debug\x12/\n" +
 	"\x06config\x18\x06 \x01(\v2\x17.google.protobuf.StructR\x06config\x12%\n" +
-	"\x04goal\x18\a \x01(\v2\x11.ax.v1alpha1.GoalR\x04goal\x12.\n" +
-	"\x05retry\x18\b \x01(\v2\x18.ax.v1alpha1.RetryConfigR\x05retry\x121\n" +
-	"\agateway\x18\t \x01(\v2\x17.ax.v1alpha1.GatewayRefR\agateway\x12\x1d\n" +
+	"\x04goal\x18\a \x01(\v2\x11.ax.v1alpha1.GoalR\x04goal\x121\n" +
+	"\agateway\x18\b \x01(\v2\x17.ax.v1alpha1.GatewayRefR\agateway\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\n" +
-	" \x01(\tR\tsessionId\"2\n" +
+	"session_id\x18\t \x01(\tR\tsessionId\"2\n" +
 	"\x06EnvVar\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value\"\xdd\x01\n" +
-	"\vRetryConfig\x12\x1f\n" +
-	"\vmax_retries\x18\x01 \x01(\x05R\n" +
-	"maxRetries\x12B\n" +
-	"\x0finitial_backoff\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x0einitialBackoff\x12:\n" +
-	"\vmax_backoff\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\n" +
-	"maxBackoff\x12-\n" +
-	"\x12backoff_multiplier\x18\x04 \x01(\x01R\x11backoffMultiplier\"\x1a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\x1a\n" +
 	"\x04Goal\x12\x12\n" +
-	"\x04text\x18\x01 \x01(\tR\x04text\"\x9f\x01\n" +
-	"\vTaskOutcome\x12/\n" +
-	"\x06result\x18\x01 \x01(\x0e2\x17.ax.v1alpha1.TaskResultR\x06result\x12*\n" +
-	"\x06status\x18\x02 \x01(\v2\x12.google.rpc.StatusR\x06status\x12\x1b\n" +
-	"\texit_code\x18\x03 \x01(\x05R\bexitCode\x12\x16\n" +
-	"\x06output\x18\x04 \x01(\tR\x06output\"a\n" +
-	"\x10TaskStatusDetail\x125\n" +
-	"\x06reason\x18\x01 \x01(\x0e2\x1d.ax.v1alpha1.TaskStatusReasonR\x06reason\x12\x16\n" +
-	"\x06detail\x18\x02 \x01(\tR\x06detail\"\xe2\x03\n" +
+	"\x04text\x18\x01 \x01(\tR\x04text\"\x85\x02\n" +
 	"\n" +
 	"TaskStatus\x12\x14\n" +
 	"\x05actor\x18\x01 \x01(\tR\x05actor\x12\x1b\n" +
@@ -1307,58 +934,39 @@ const file_pkg_apis_v1alpha1_task_proto_rawDesc = "" +
 	"\n" +
 	"conditions\x18\x04 \x03(\v2\x16.ax.v1alpha1.ConditionR\n" +
 	"conditions\x12,\n" +
-	"\x05state\x18\x05 \x01(\x0e2\x16.ax.v1alpha1.TaskStateR\x05state\x12B\n" +
-	"\rstatus_detail\x18\x06 \x01(\v2\x1d.ax.v1alpha1.TaskStatusDetailR\fstatusDetail\x122\n" +
-	"\aoutcome\x18\a \x01(\v2\x18.ax.v1alpha1.TaskOutcomeR\aoutcome\x12\x18\n" +
-	"\aattempt\x18\b \x01(\x05R\aattempt\x12\x1e\n" +
-	"\n" +
-	"generation\x18\t \x01(\x03R\n" +
-	"generation\x12#\n" +
-	"\rresolved_argv\x18\n" +
-	" \x03(\tR\fresolvedArgv\x12)\n" +
-	"\x10previous_failure\x18\v \x01(\tR\x0fpreviousFailure\"@\n" +
+	"\x05state\x18\x05 \x01(\x0e2\x16.ax.v1alpha1.TaskStateR\x05state\x12#\n" +
+	"\rresolved_argv\x18\x06 \x03(\tR\fresolvedArgv\"@\n" +
 	"\x0eGetTaskRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\\\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"j\n" +
 	"\x10ListTasksRequest\x12\x1a\n" +
-	"\batespace\x18\x01 \x01(\tR\batespace\x12\x14\n" +
-	"\x05limit\x18\x02 \x01(\x03R\x05limit\x12\x16\n" +
-	"\x06offset\x18\x03 \x01(\x03R\x06offset\"<\n" +
+	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x03 \x01(\tR\tpageToken\"d\n" +
 	"\x11ListTasksResponse\x12'\n" +
-	"\x05tasks\x18\x01 \x03(\v2\x11.ax.v1alpha1.TaskR\x05tasks\":\n" +
+	"\x05tasks\x18\x01 \x03(\v2\x11.ax.v1alpha1.TaskR\x05tasks\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\":\n" +
 	"\x11CreateTaskRequest\x12%\n" +
 	"\x04task\x18\x01 \x01(\v2\x11.ax.v1alpha1.TaskR\x04task\"C\n" +
 	"\x11DeleteTaskRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x14\n" +
-	"\x12DeleteTaskResponse\"D\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"D\n" +
 	"\x12SuspendTaskRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"C\n" +
 	"\x11ResumeTaskRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name*\x8b\x02\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name*\xdf\x01\n" +
 	"\tTaskState\x12\x1a\n" +
-	"\x16TASK_STATE_UNSPECIFIED\x10\x00\x12\x13\n" +
-	"\x0fTASK_STATE_IDLE\x10\x01\x12\x16\n" +
-	"\x12TASK_STATE_WORKING\x10\x02\x12\x1e\n" +
-	"\x1aTASK_STATE_REQUIRES_ACTION\x10\x03\x12\x18\n" +
-	"\x14TASK_STATE_COMPLETED\x10\x04\x12\x15\n" +
-	"\x11TASK_STATE_FAILED\x10\x05\x12\x18\n" +
-	"\x14TASK_STATE_CANCELLED\x10\x06\x12\x15\n" +
-	"\x11TASK_STATE_QUEUED\x10\a\x12\x18\n" +
-	"\x14TASK_STATE_SUSPENDED\x10\b\x12\x19\n" +
-	"\x15TASK_STATE_SUSPENDING\x10\t*w\n" +
-	"\n" +
-	"TaskResult\x12\x1b\n" +
-	"\x17TASK_RESULT_UNSPECIFIED\x10\x00\x12\x19\n" +
-	"\x15TASK_RESULT_SUCCEEDED\x10\x01\x12\x16\n" +
-	"\x12TASK_RESULT_FAILED\x10\x02\x12\x19\n" +
-	"\x15TASK_RESULT_CANCELLED\x10\x03*\x8a\x01\n" +
-	"\x10TaskStatusReason\x12\"\n" +
-	"\x1eTASK_STATUS_REASON_UNSPECIFIED\x10\x00\x12*\n" +
-	"&TASK_STATUS_REASON_PROVISIONING_FAILED\x10\x01\x12&\n" +
-	"\"TASK_STATUS_REASON_SANDBOX_CRASHED\x10\x02B(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\x16TASK_STATE_UNSPECIFIED\x10\x00\x12\x17\n" +
+	"\x13TASK_STATE_RESUMING\x10\x01\x12\x16\n" +
+	"\x12TASK_STATE_RUNNING\x10\x02\x12\x19\n" +
+	"\x15TASK_STATE_SUSPENDING\x10\x03\x12\x18\n" +
+	"\x14TASK_STATE_SUSPENDED\x10\x04\x12\x16\n" +
+	"\x12TASK_STATE_CRASHED\x10\x05\x12\x17\n" +
+	"\x13TASK_STATE_DELETING\x10\x06\x12\x18\n" +
+	"\x14TASK_STATE_REVERTING\x10\a\"\x05\b\b\x10\xc7\x01B(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var (
 	file_pkg_apis_v1alpha1_task_proto_rawDescOnce sync.Once
@@ -1372,66 +980,50 @@ func file_pkg_apis_v1alpha1_task_proto_rawDescGZIP() []byte {
 	return file_pkg_apis_v1alpha1_task_proto_rawDescData
 }
 
-var file_pkg_apis_v1alpha1_task_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_pkg_apis_v1alpha1_task_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_pkg_apis_v1alpha1_task_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_pkg_apis_v1alpha1_task_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_pkg_apis_v1alpha1_task_proto_goTypes = []any{
-	(TaskState)(0),              // 0: ax.v1alpha1.TaskState
-	(TaskResult)(0),             // 1: ax.v1alpha1.TaskResult
-	(TaskStatusReason)(0),       // 2: ax.v1alpha1.TaskStatusReason
-	(*Task)(nil),                // 3: ax.v1alpha1.Task
-	(*TaskSpec)(nil),            // 4: ax.v1alpha1.TaskSpec
-	(*EnvVar)(nil),              // 5: ax.v1alpha1.EnvVar
-	(*RetryConfig)(nil),         // 6: ax.v1alpha1.RetryConfig
-	(*Goal)(nil),                // 7: ax.v1alpha1.Goal
-	(*TaskOutcome)(nil),         // 8: ax.v1alpha1.TaskOutcome
-	(*TaskStatusDetail)(nil),    // 9: ax.v1alpha1.TaskStatusDetail
-	(*TaskStatus)(nil),          // 10: ax.v1alpha1.TaskStatus
-	(*GetTaskRequest)(nil),      // 11: ax.v1alpha1.GetTaskRequest
-	(*ListTasksRequest)(nil),    // 12: ax.v1alpha1.ListTasksRequest
-	(*ListTasksResponse)(nil),   // 13: ax.v1alpha1.ListTasksResponse
-	(*CreateTaskRequest)(nil),   // 14: ax.v1alpha1.CreateTaskRequest
-	(*DeleteTaskRequest)(nil),   // 15: ax.v1alpha1.DeleteTaskRequest
-	(*DeleteTaskResponse)(nil),  // 16: ax.v1alpha1.DeleteTaskResponse
-	(*SuspendTaskRequest)(nil),  // 17: ax.v1alpha1.SuspendTaskRequest
-	(*ResumeTaskRequest)(nil),   // 18: ax.v1alpha1.ResumeTaskRequest
-	(*ObjectMeta)(nil),          // 19: ax.v1alpha1.ObjectMeta
-	(*Profile)(nil),             // 20: ax.v1alpha1.Profile
-	(*WorkspaceRef)(nil),        // 21: ax.v1alpha1.WorkspaceRef
-	(*structpb.Struct)(nil),     // 22: google.protobuf.Struct
-	(*GatewayRef)(nil),          // 23: ax.v1alpha1.GatewayRef
-	(*durationpb.Duration)(nil), // 24: google.protobuf.Duration
-	(*status.Status)(nil),       // 25: google.rpc.Status
-	(*ObjectRef)(nil),           // 26: ax.v1alpha1.ObjectRef
-	(*Condition)(nil),           // 27: ax.v1alpha1.Condition
+	(TaskState)(0),             // 0: ax.v1alpha1.TaskState
+	(*Task)(nil),               // 1: ax.v1alpha1.Task
+	(*TaskSpec)(nil),           // 2: ax.v1alpha1.TaskSpec
+	(*EnvVar)(nil),             // 3: ax.v1alpha1.EnvVar
+	(*Goal)(nil),               // 4: ax.v1alpha1.Goal
+	(*TaskStatus)(nil),         // 5: ax.v1alpha1.TaskStatus
+	(*GetTaskRequest)(nil),     // 6: ax.v1alpha1.GetTaskRequest
+	(*ListTasksRequest)(nil),   // 7: ax.v1alpha1.ListTasksRequest
+	(*ListTasksResponse)(nil),  // 8: ax.v1alpha1.ListTasksResponse
+	(*CreateTaskRequest)(nil),  // 9: ax.v1alpha1.CreateTaskRequest
+	(*DeleteTaskRequest)(nil),  // 10: ax.v1alpha1.DeleteTaskRequest
+	(*SuspendTaskRequest)(nil), // 11: ax.v1alpha1.SuspendTaskRequest
+	(*ResumeTaskRequest)(nil),  // 12: ax.v1alpha1.ResumeTaskRequest
+	(*ObjectMeta)(nil),         // 13: ax.v1alpha1.ObjectMeta
+	(*Profile)(nil),            // 14: ax.v1alpha1.Profile
+	(*WorkspaceRef)(nil),       // 15: ax.v1alpha1.WorkspaceRef
+	(*structpb.Struct)(nil),    // 16: google.protobuf.Struct
+	(*GatewayRef)(nil),         // 17: ax.v1alpha1.GatewayRef
+	(*ObjectRef)(nil),          // 18: ax.v1alpha1.ObjectRef
+	(*Condition)(nil),          // 19: ax.v1alpha1.Condition
 }
 var file_pkg_apis_v1alpha1_task_proto_depIdxs = []int32{
-	19, // 0: ax.v1alpha1.Task.metadata:type_name -> ax.v1alpha1.ObjectMeta
-	4,  // 1: ax.v1alpha1.Task.spec:type_name -> ax.v1alpha1.TaskSpec
-	10, // 2: ax.v1alpha1.Task.status:type_name -> ax.v1alpha1.TaskStatus
-	20, // 3: ax.v1alpha1.TaskSpec.profile:type_name -> ax.v1alpha1.Profile
-	5,  // 4: ax.v1alpha1.TaskSpec.env:type_name -> ax.v1alpha1.EnvVar
-	21, // 5: ax.v1alpha1.TaskSpec.workspace:type_name -> ax.v1alpha1.WorkspaceRef
-	22, // 6: ax.v1alpha1.TaskSpec.config:type_name -> google.protobuf.Struct
-	7,  // 7: ax.v1alpha1.TaskSpec.goal:type_name -> ax.v1alpha1.Goal
-	6,  // 8: ax.v1alpha1.TaskSpec.retry:type_name -> ax.v1alpha1.RetryConfig
-	23, // 9: ax.v1alpha1.TaskSpec.gateway:type_name -> ax.v1alpha1.GatewayRef
-	24, // 10: ax.v1alpha1.RetryConfig.initial_backoff:type_name -> google.protobuf.Duration
-	24, // 11: ax.v1alpha1.RetryConfig.max_backoff:type_name -> google.protobuf.Duration
-	1,  // 12: ax.v1alpha1.TaskOutcome.result:type_name -> ax.v1alpha1.TaskResult
-	25, // 13: ax.v1alpha1.TaskOutcome.status:type_name -> google.rpc.Status
-	2,  // 14: ax.v1alpha1.TaskStatusDetail.reason:type_name -> ax.v1alpha1.TaskStatusReason
-	26, // 15: ax.v1alpha1.TaskStatus.ate_template:type_name -> ax.v1alpha1.ObjectRef
-	27, // 16: ax.v1alpha1.TaskStatus.conditions:type_name -> ax.v1alpha1.Condition
-	0,  // 17: ax.v1alpha1.TaskStatus.state:type_name -> ax.v1alpha1.TaskState
-	9,  // 18: ax.v1alpha1.TaskStatus.status_detail:type_name -> ax.v1alpha1.TaskStatusDetail
-	8,  // 19: ax.v1alpha1.TaskStatus.outcome:type_name -> ax.v1alpha1.TaskOutcome
-	3,  // 20: ax.v1alpha1.ListTasksResponse.tasks:type_name -> ax.v1alpha1.Task
-	3,  // 21: ax.v1alpha1.CreateTaskRequest.task:type_name -> ax.v1alpha1.Task
-	22, // [22:22] is the sub-list for method output_type
-	22, // [22:22] is the sub-list for method input_type
-	22, // [22:22] is the sub-list for extension type_name
-	22, // [22:22] is the sub-list for extension extendee
-	0,  // [0:22] is the sub-list for field type_name
+	13, // 0: ax.v1alpha1.Task.metadata:type_name -> ax.v1alpha1.ObjectMeta
+	2,  // 1: ax.v1alpha1.Task.spec:type_name -> ax.v1alpha1.TaskSpec
+	5,  // 2: ax.v1alpha1.Task.status:type_name -> ax.v1alpha1.TaskStatus
+	14, // 3: ax.v1alpha1.TaskSpec.profile:type_name -> ax.v1alpha1.Profile
+	3,  // 4: ax.v1alpha1.TaskSpec.env:type_name -> ax.v1alpha1.EnvVar
+	15, // 5: ax.v1alpha1.TaskSpec.workspace:type_name -> ax.v1alpha1.WorkspaceRef
+	16, // 6: ax.v1alpha1.TaskSpec.config:type_name -> google.protobuf.Struct
+	4,  // 7: ax.v1alpha1.TaskSpec.goal:type_name -> ax.v1alpha1.Goal
+	17, // 8: ax.v1alpha1.TaskSpec.gateway:type_name -> ax.v1alpha1.GatewayRef
+	18, // 9: ax.v1alpha1.TaskStatus.ate_template:type_name -> ax.v1alpha1.ObjectRef
+	19, // 10: ax.v1alpha1.TaskStatus.conditions:type_name -> ax.v1alpha1.Condition
+	0,  // 11: ax.v1alpha1.TaskStatus.state:type_name -> ax.v1alpha1.TaskState
+	1,  // 12: ax.v1alpha1.ListTasksResponse.tasks:type_name -> ax.v1alpha1.Task
+	1,  // 13: ax.v1alpha1.CreateTaskRequest.task:type_name -> ax.v1alpha1.Task
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_pkg_apis_v1alpha1_task_proto_init() }
@@ -1447,8 +1039,8 @@ func file_pkg_apis_v1alpha1_task_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_apis_v1alpha1_task_proto_rawDesc), len(file_pkg_apis_v1alpha1_task_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   16,
+			NumEnums:      1,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

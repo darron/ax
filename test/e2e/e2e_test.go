@@ -17,6 +17,7 @@ package e2e_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -30,15 +31,15 @@ import (
 const (
 	defaultAtespace = "default"
 
-	// sampleRepo is a bare Git repository baked into the E2E task-runner image
-	// (see test/e2e/Dockerfile.task-runner.e2e). Tag v1.0.0 contains
+	// sampleRepo is a bare Git repository baked into the E2E runner image
+	// (see test/e2e/Dockerfile.runner.e2e). Tag v1.0.0 contains
 	// app.py printing "hello from git repo v1".
 	sampleRepo = "file:///opt/ax-e2e-sample-repo.git"
 
-	// probeURL is the in-sandbox address of the ax-task-runner probe server.
+	// probeURL is the in-sandbox address of the ax-runner probe server.
 	probeURL = "http://127.0.0.1:80"
 
-	// metadataURL is the in-sandbox address of the ax-task-runner metadata server.
+	// metadataURL is the in-sandbox address of the ax-runner metadata server.
 	metadataURL = "http://127.0.0.1:8099"
 )
 
@@ -87,6 +88,8 @@ metadata:
   name: {{.Name}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   setup:
     git:
     - name: origin
@@ -187,6 +190,8 @@ metadata:
   name: {{.Name}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   debug: {{.Debug}}
 `
 
@@ -237,11 +242,11 @@ func TestE2E_GatewayCRUD(t *testing.T) {
 // TestE2E_TaskLifecycleAndSubstrateSync verifies that a Task and its Substrate
 // resources stay in sync across its lifecycle:
 //   - A new Task starts Suspended and is immutable.
-//   - Substrate has a suspended Actor backed by a per-task ActorTemplate
-//     (<task>-tmpl-<hash>) with the /readyz:80 wakeup probe and a snapshot config.
+//   - Substrate has a suspended Actor backed by a shared Profile ActorTemplate
+//     (ax-<hash>) with the /readyz:80 wakeup probe and a snapshot config.
 //   - Resuming moves the Task to Running with WorkspaceReady and Ready
 //     conditions, on the worker Substrate reports.
-//   - Deleting the Task removes the Actor and ActorTemplate.
+//   - Deleting the Task removes the Actor while preserving the shared template.
 func TestE2E_TaskLifecycleAndSubstrateSync(t *testing.T) {
 	ctx := t.Context()
 	ns := defaultAtespace
@@ -259,9 +264,10 @@ func TestE2E_TaskLifecycleAndSubstrateSync(t *testing.T) {
 	}
 
 	// 2. Tasks are immutable: both CreateTask and `ax apply` reject a duplicate.
+	// The spec must pass validation so the server reaches the existence check.
 	_, err := env.AXClient.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: name, Atespace: ns},
-		Spec:     &v1alpha1.TaskSpec{},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: os.Getenv("AX_E2E_TASK_IMAGE")}},
 	}})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("duplicate CreateTask: got %v, want FailedPrecondition", err)
@@ -272,7 +278,7 @@ func TestE2E_TaskLifecycleAndSubstrateSync(t *testing.T) {
 	}
 	assertContains(t, "duplicate 'ax apply'", out, "already exists and is immutable")
 
-	// 3. Substrate has a suspended Actor using a per-task ActorTemplate.
+	// 3. Substrate has a suspended Actor using a shared Profile ActorTemplate.
 	actor := env.getActor(t, ns, name, ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
 	actorUID := actor.GetMetadata().GetUid()
 	if got := task.GetStatus().GetActorUid(); actorUID == "" || got != actorUID {
@@ -281,8 +287,8 @@ func TestE2E_TaskLifecycleAndSubstrateSync(t *testing.T) {
 	assertContains(t, "'ax describe task'", env.mustRunAX(t, ns, "describe", "task", name),
 		"Actor UID:    "+actorUID+"\n")
 	tmplName := actor.GetActorTemplate().GetName()
-	if !strings.HasPrefix(tmplName, name+"-tmpl-") {
-		t.Fatalf("actor template = %q, want prefix %q", tmplName, name+"-tmpl-")
+	if !strings.HasPrefix(tmplName, "ax-") {
+		t.Fatalf("actor template = %q, want prefix %q", tmplName, "ax-")
 	}
 	tmpl, err := env.SubstrateClient.GetActorTemplate(ctx, ns, tmplName)
 	if err != nil {
@@ -294,15 +300,15 @@ func TestE2E_TaskLifecycleAndSubstrateSync(t *testing.T) {
 	if probe := tmpl.GetContainers()[0].GetWakeupProbe().GetHttpGet(); probe.GetPath() != "/readyz" || probe.GetPort() != 80 {
 		t.Fatalf("unexpected WakeupProbe: %+v", tmpl.GetContainers()[0].GetWakeupProbe())
 	}
-	// Verify that the ActorTemplate has a SnapshotConfig set with VOLUMES fidelity.
-	if sc := tmpl.GetSnapshotConfig(); sc == nil || sc.GetPreferredFidelity() != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES {
+	// Verify that the ActorTemplate has a SnapshotConfig set with ROOTFS fidelity.
+	if sc := tmpl.GetSnapshotConfig(); sc == nil || sc.GetPreferredFidelity() != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS {
 		t.Fatalf("unexpected SnapshotConfig: %+v", sc)
 	}
 
-	// 4. Resuming moves the task to Working on a worker reported by Substrate.
+	// 4. Resuming moves the task to Running on a worker reported by Substrate.
 	assertContains(t, "'ax resume task'", env.mustRunAX(t, ns, "resume", "task", name), "resumed")
 	task = env.getTask(t, ns, name)
-	assertState(t, task, v1alpha1.TaskState_TASK_STATE_WORKING)
+	assertState(t, task, v1alpha1.TaskState_TASK_STATE_RUNNING)
 	assertCondition(t, task, "WorkspaceReady", "True", v1alpha1.ReasonSetupComplete)
 	assertCondition(t, task, "Ready", "True", v1alpha1.ReasonTaskRunning)
 	actor = env.getActor(t, ns, name, ateapipb.ActorState_ACTOR_STATE_RUNNING)
@@ -310,7 +316,7 @@ func TestE2E_TaskLifecycleAndSubstrateSync(t *testing.T) {
 		t.Fatalf("Substrate WorkerPodIps = %v, want non-empty", ips)
 	}
 
-	// 5. Deleting the task removes the AX task, the Actor, and its ActorTemplate.
+	// 5. Deleting the task removes the AX task and the Actor while preserving the shared ax-* ActorTemplate.
 	assertContains(t, "'ax delete task'", env.mustRunAX(t, ns, "delete", "task", name), "deleted")
 	if _, err := env.AXClient.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: name, Atespace: ns}); status.Code(err) != codes.NotFound {
 		t.Fatalf("AX GetTask after delete: got %v, want NotFound", err)
@@ -318,8 +324,8 @@ func TestE2E_TaskLifecycleAndSubstrateSync(t *testing.T) {
 	if _, err := env.SubstrateClient.GetActor(ctx, ns, name); status.Code(err) != codes.NotFound {
 		t.Fatalf("Substrate GetActor after delete: got %v, want NotFound", err)
 	}
-	if _, err := env.SubstrateClient.GetActorTemplate(ctx, ns, tmplName); status.Code(err) != codes.NotFound {
-		t.Fatalf("Substrate GetActorTemplate(%s) after delete: got %v, want NotFound", tmplName, err)
+	if _, err := env.SubstrateClient.GetActorTemplate(ctx, ns, tmplName); err != nil {
+		t.Fatalf("Substrate GetActorTemplate(%s) after delete: got %v, want shared template preserved", tmplName, err)
 	}
 }
 
@@ -329,6 +335,8 @@ metadata:
   name: {{.Workspace}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   setup:
     files:
     - path: hello.txt
@@ -340,6 +348,8 @@ metadata:
   name: {{.Task}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   debug: true
   workspace:
     name: {{.Workspace}}
@@ -350,7 +360,7 @@ spec:
   commands:
   - sh
   - -c
-  - "echo cmd-ran-ok > /workspace/cmd-ran.txt"
+  - "echo cmd-ran-ok > /workspace/cmd-ran.txt && exec sleep 300"
 `
 
 // TestE2E_MetadataServerAndGuestExec verifies the guest environment of a
@@ -427,6 +437,8 @@ metadata:
   name: {{.GitWorkspace}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   setup:
     git:
     - name: sample
@@ -447,6 +459,8 @@ metadata:
   name: {{.Task}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   debug: true
   workspace:
     name: {{.GitWorkspace}}
@@ -497,6 +511,8 @@ metadata:
   name: {{.Workspace}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   setup:
     files:
     - path: seed.txt
@@ -508,6 +524,8 @@ metadata:
   name: {{.Task}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   debug: true
   workspace:
     name: {{.Workspace}}
@@ -574,7 +592,7 @@ func TestE2E_DescribeAndAtespaceIsolation(t *testing.T) {
 
 	// 3. `ax describe task` reflects the running task and its conditions.
 	assertContains(t, "'ax describe task'", env.mustRunAX(t, ns, "describe", "task", task),
-		task, ns, "Working", "WorkspaceReady", v1alpha1.ReasonTaskRunning)
+		task, ns, "Running", "WorkspaceReady", v1alpha1.ReasonTaskRunning)
 }
 
 const gatewayEgressManifest = `apiVersion: ax.io/v1alpha1
@@ -609,9 +627,27 @@ metadata:
   name: {{.Task}}
   atespace: {{.Atespace}}
 spec:
+  profile:
+    image: {{taskImage}}
   debug: true
   gateway:
     name: {{.Gateway}}
+`
+
+const gatewayEgressWorkspaceManifest = `apiVersion: ax.io/v1alpha1
+kind: Workspace
+metadata:
+  name: {{.Workspace}}
+  atespace: {{.Atespace}}
+spec:
+  profile:
+    image: {{taskImage}}
+  setup:
+    gateway:
+      name: {{.Gateway}}
+    commands:
+    # A request can fail with 503 right after the setup starts.
+    - "curl -sf -m 30 --retry 5 {{.URL}}"
 `
 
 // TestE2E_GatewayEgress verifies that a Gateway decides what a task can reach.
@@ -623,8 +659,8 @@ spec:
 //   - A host without a rule is unreachable.
 //   - ax-server is unreachable even though a rule names it.
 //   - A task without a Gateway reaches nothing.
-//   - Editing or deleting the Gateway does not affect a task that already
-//     runs with it.
+//   - A workspace set up through the Gateway reaches the echo server.
+//   - Editing the Gateway does not affect a task that already runs with it.
 func TestE2E_GatewayEgress(t *testing.T) {
 	ns := defaultAtespace
 	gw := uniqueName("gw-egress")
@@ -632,7 +668,9 @@ func TestE2E_GatewayEgress(t *testing.T) {
 	unlabeled := uniqueName("gw-egress-plain")
 	bound := uniqueName("task-egress")
 	unbound := uniqueName("task-noegress")
+	ws := uniqueName("ws-egress")
 	env.deleteOnCleanup(t, ns, "gateway", gw)
+	env.deleteOnCleanup(t, ns, "workspace", ws)
 	env.deleteOnCleanup(t, ns, "task", bound)
 	env.deleteOnCleanup(t, ns, "task", unbound)
 
@@ -721,16 +759,148 @@ func TestE2E_GatewayEgress(t *testing.T) {
 		t.Fatalf("GET %s from a task without a gateway = %q, want %q", echoURL, got, want)
 	}
 
-	// 6. Editing and then deleting the Gateway does not affect the task,
-	// across a suspend and resume. The edited Gateway no longer allows the
-	// echo server.
+	// 6. A workspace is set up through the Gateway. `ax apply` fails unless
+	// its setup command reaches the echo server.
+	env.apply(t, ns, renderYAML(t, gatewayEgressWorkspaceManifest, map[string]string{
+		"Workspace": ws, "Gateway": gw, "Atespace": ns, "URL": echoURL,
+	}))
+
+	// 7. Editing the Gateway does not affect the task, across a suspend and
+	// resume. The edited Gateway no longer allows the echo server.
 	env.apply(t, ns, renderYAML(t, gatewayCRUDManifest, map[string]string{"Name": gw, "Atespace": ns, "Host": noRuleHost}))
-	for _, change := range []string{"edited", "deleted"} {
-		if change == "deleted" {
-			env.mustRunAX(t, ns, "delete", "gateway", gw)
-		}
-		env.mustRunAX(t, ns, "suspend", "task", bound)
-		env.mustRunAX(t, ns, "resume", "task", bound)
-		assertContains(t, "request received after the gateway was "+change, received(), "Bearer e2e-token")
+	env.mustRunAX(t, ns, "suspend", "task", bound)
+	env.mustRunAX(t, ns, "resume", "task", bound)
+	assertContains(t, "request received after the gateway was edited", received(), "Bearer e2e-token")
+}
+
+const launcherDoneManifest = `apiVersion: ax.io/v1alpha1
+kind: Workspace
+metadata:
+  name: {{.Workspace}}
+  atespace: {{.Atespace}}
+spec:
+  profile:
+    image: {{taskImage}}
+  setup:
+    {{- if .Repo }}
+    git:
+    - name: sample
+      dir: "."
+      repo: {{.Repo}}
+      ref: v1.0.0
+    {{- else }}
+    files:
+    - path: seed.txt
+      content: "launcher-seed"
+    {{- end }}
+---
+apiVersion: ax.io/v1alpha1
+kind: Task
+metadata:
+  name: {{.Task}}
+  atespace: {{.Atespace}}
+spec:
+  profile:
+    image: {{taskImage}}
+  debug: true
+  workspace:
+    name: {{.Workspace}}
+    path: {{.WorkspacePath}}
+  sessionId: {{.Session}}
+  goal:
+    text: {{.Goal}}
+`
+
+// TestE2E_LauncherDoneAcrossSuspendResume verifies that an auto-launched task
+// (spec.goal with no spec.commands) runs /usr/local/bin/ax-launcher as UID
+// 1000, records <wsPath>/.ax/launcher-done after the launcher exits 0 even
+// though ax-runner runs without CAP_DAC_OVERRIDE, restores UID 1000 ownership
+// of .ax, and does not re-run the launcher when suspended and resumed.
+func TestE2E_LauncherDoneAcrossSuspendResume(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		wsPath string
+		repo   string
+	}{
+		{name: "DefaultWorkspace", wsPath: "/workspace"},
+		{name: "GitWorkspaceCustomPath", wsPath: "/workspace/primary", repo: sampleRepo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := defaultAtespace
+			ws := uniqueName("ws-launcher")
+			task := uniqueName("task-launcher")
+			env.deleteOnCleanup(t, ns, "workspace", ws)
+			env.deleteOnCleanup(t, ns, "task", task)
+
+			const (
+				goal    = "summarize-the-repo"
+				session = "session-launcher-e2e"
+			)
+			env.apply(t, ns, renderYAML(t, launcherDoneManifest, map[string]string{
+				"Workspace":     ws,
+				"WorkspacePath": tc.wsPath,
+				"Repo":          tc.repo,
+				"Task":          task,
+				"Atespace":      ns,
+				"Goal":          goal,
+				"Session":       session,
+			}))
+			env.mustRunAX(t, ns, "resume", "task", task)
+
+			axDir := tc.wsPath + "/.ax"
+			outputFile := axDir + "/output"
+			doneFile := axDir + "/launcher-done"
+			runsFile := axDir + "/e2e-launcher-runs"
+
+			// 1. Wait for the launcher to run as UID 1000 and write $AX_OUTPUT_FILE.
+			var output string
+			if err := poll(30*time.Second, 250*time.Millisecond, func() error {
+				out, err := env.runAX(ns, "ssh", task, "--", "cat", outputFile)
+				if err != nil {
+					return fmt.Errorf("%w: %s", err, out)
+				}
+				if strings.TrimSpace(out) == "" {
+					return fmt.Errorf("output file is still empty")
+				}
+				output = out
+				return nil
+			}); err != nil {
+				t.Fatalf("launcher did not write %s: %v", outputFile, err)
+			}
+			assertContains(t, "launcher output", output, "uid=1000", "goal="+goal, "session="+session)
+
+			// 2. Wait for ax-runner to record <wsPath>/.ax/launcher-done after
+			// the launcher exits 0, and hand .ax back to UID 1000.
+			if err := poll(15*time.Second, 250*time.Millisecond, func() error {
+				out, err := env.runAX(ns, "ssh", task, "--", "test", "-s", doneFile)
+				if err != nil {
+					return fmt.Errorf("%w: %s", err, out)
+				}
+				return nil
+			}); err != nil {
+				diag, _ := env.runAX(ns, "ssh", task, "--", "ls", "-la", tc.wsPath, axDir)
+				t.Fatalf("ax-runner did not record %s: %v\n%s", doneFile, err, diag)
+			}
+			if owner := strings.TrimSpace(env.ssh(t, ns, task, "stat -c '%u:%g' "+axDir)); owner != "1000:1000" {
+				t.Fatalf("owner of %s = %q, want 1000:1000", axDir, owner)
+			}
+
+			runsBefore := strings.Count(env.ssh(t, ns, task, "cat "+runsFile), "run")
+			if runsBefore != 1 {
+				t.Fatalf("launcher runs before suspend = %d, want 1", runsBefore)
+			}
+
+			// 3. Suspend and resume the task; the finished launcher must not run again.
+			env.mustRunAX(t, ns, "suspend", "task", task)
+			env.mustRunAX(t, ns, "resume", "task", task)
+
+			// Give any erroneously restarted launcher time to execute before checking.
+			time.Sleep(2 * time.Second)
+			runsAfter := strings.Count(env.ssh(t, ns, task, "cat "+runsFile), "run")
+			if runsAfter != 1 {
+				t.Fatalf("launcher ran %d times across suspend/resume, want 1", runsAfter)
+			}
+			env.ssh(t, ns, task, "test -s "+doneFile)
+		})
 	}
 }

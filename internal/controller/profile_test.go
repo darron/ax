@@ -18,11 +18,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/controller"
-	"github.com/google/ax/internal/substrate"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
 func TestEffectiveProfile(t *testing.T) {
@@ -130,11 +129,11 @@ func TestResolveProfileTemplate(t *testing.T) {
 		},
 	}
 
-	_, n1, tmpl1, err := controller.ResolveProfileTemplate("default", p1, "", "runner@sha256:r1")
+	_, n1, tmpl1, err := controller.ResolveProfileTemplate("default", p1, "runner@sha256:r1")
 	if err != nil {
 		t.Fatalf("ResolveProfileTemplate(p1): %v", err)
 	}
-	_, n2, _, err := controller.ResolveProfileTemplate("default", p2, "", "runner@sha256:r1")
+	_, n2, _, err := controller.ResolveProfileTemplate("default", p2, "runner@sha256:r1")
 	if err != nil {
 		t.Fatalf("ResolveProfileTemplate(p2): %v", err)
 	}
@@ -144,7 +143,7 @@ func TestResolveProfileTemplate(t *testing.T) {
 	if !strings.HasPrefix(n1, "ax-") || len(n1) != 19 {
 		t.Fatalf("unexpected template name format %q", n1)
 	}
-	if err := apivalidation.ValidateName(n1); err != nil {
+	if err := content.IsDNS1123Label(n1); len(err) > 0 {
 		t.Fatalf("template name %q is not a valid RFC 1123 name: %v", n1, err)
 	}
 	if tmpl1.GetSnapshotConfig().GetPreferredFidelity() != controller.DefaultProfileSnapshotFidelity {
@@ -152,14 +151,14 @@ func TestResolveProfileTemplate(t *testing.T) {
 	}
 
 	// Omitted CPU/memory equivalent to Substrate's defaults (1000m, 512Mi) hash identically.
-	_, nOmitted, _, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{Image: "img@sha256:abc"}, "", "runner@sha256:r1")
+	_, nOmitted, _, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{Image: "img@sha256:abc"}, "runner@sha256:r1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, nExplicitDefault, _, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{
 		Image:     "img@sha256:abc",
 		Resources: &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: "1000m", Memory: "512Mi"}},
-	}, "", "runner@sha256:r1")
+	}, "runner@sha256:r1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,25 +166,16 @@ func TestResolveProfileTemplate(t *testing.T) {
 		t.Errorf("omitted defaults (%q) != explicit defaults (%q)", nOmitted, nExplicitDefault)
 	}
 
-	// Omitted profile image uses defaultTaskImage (or v1alpha1.DefaultTaskImage when empty).
-	customDefault := "us-docker.pkg.dev/proj/img@sha256:def"
-	_, nDefaultImg, tmplDefaultImg, err := controller.ResolveProfileTemplate("default", nil, customDefault, "runner@sha256:r1")
-	if err != nil {
-		t.Fatal(err)
+	// A profile without image or ateTemplate.name is rejected.
+	if _, _, _, err := controller.ResolveProfileTemplate("default", nil, "runner@sha256:r1"); err == nil {
+		t.Error("ResolveProfileTemplate(nil profile) succeeded, want an error")
 	}
-	if got := tmplDefaultImg.GetContainers()[0].GetImage(); got != customDefault {
-		t.Errorf("default image = %q, want %q", got, customDefault)
-	}
-	_, nExplicitSame, _, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{Image: customDefault}, "", "runner@sha256:r1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if nDefaultImg != nExplicitSame {
-		t.Errorf("omitted profile image with defaultTaskImage (%q) != explicit image (%q)", nDefaultImg, nExplicitSame)
+	if _, _, _, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{Resources: &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: "2"}}}, "runner@sha256:r1"); err == nil {
+		t.Error("ResolveProfileTemplate(resources-only profile) succeeded, want an error")
 	}
 
 	// Changing runner volume image produces a distinct template hash.
-	_, nRunner2, _, err := controller.ResolveProfileTemplate("default", p1, "", "runner@sha256:r2")
+	_, nRunner2, _, err := controller.ResolveProfileTemplate("default", p1, "runner@sha256:r2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,13 +184,13 @@ func TestResolveProfileTemplate(t *testing.T) {
 	}
 
 	// Explicit ateTemplate.name returns that name with nil template spec.
-	directAtespace, directName, directTmpl, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "gpu-base"}}, customDefault, "runner@sha256:r1")
+	directAtespace, directName, directTmpl, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "gpu-base"}}, "runner@sha256:r1")
 	if err != nil || directAtespace != "default" || directName != "gpu-base" || directTmpl != nil {
 		t.Fatalf("ResolveProfileTemplate(ateTemplate.name) = (%q, %q, %v, %v), want (\"default\", \"gpu-base\", nil, nil)", directAtespace, directName, directTmpl, err)
 	}
 
 	// ateTemplate.atespace points the lookup at another atespace.
-	crossAtespace, crossName, crossTmpl, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "gpu-base", Atespace: "shared"}}, customDefault, "runner@sha256:r1")
+	crossAtespace, crossName, crossTmpl, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "gpu-base", Atespace: "shared"}}, "runner@sha256:r1")
 	if err != nil || crossAtespace != "shared" || crossName != "gpu-base" || crossTmpl != nil {
 		t.Fatalf("ResolveProfileTemplate(ateTemplate.atespace) = (%q, %q, %v, %v), want (\"shared\", \"gpu-base\", nil, nil)", crossAtespace, crossName, crossTmpl, err)
 	}
@@ -218,40 +208,28 @@ func TestProfileTemplateAtespace(t *testing.T) {
 	}
 }
 
-// A runner image is mounted read-only into the Profile template and run from
-// there; without one the template runs the runner baked into the image.
+// The runner image is mounted read-only into the Profile template and run from
+// there.
 func TestResolveProfileTemplate_MountsRunnerVolume(t *testing.T) {
 	const runner = "ghcr.io/google/ax/ax-runner-volume@sha256:r1"
 	p := &v1alpha1.Profile{Image: "ghcr.io/agent@sha256:a"}
 
-	_, _, tmpl, err := controller.ResolveProfileTemplate("default", p, "", runner)
+	_, _, tmpl, err := controller.ResolveProfileTemplate("default", p, runner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := tmpl.GetContainers()[0].GetCommand(), v1alpha1.RunnerMountPath+"/ax-task-runner"; len(got) != 1 || got[0] != want {
+	if got, want := tmpl.GetContainers()[0].GetCommand(), v1alpha1.RunnerMountPath+"/ax-runner"; len(got) != 1 || got[0] != want {
 		t.Errorf("command = %v, want [%s]", got, want)
 	}
 	if !hasImageVolume(tmpl.GetVolumes(), runner) {
 		t.Errorf("volumes = %v, want an image volume of %q", tmpl.GetVolumes(), runner)
 	}
-
-	_, _, tmpl, err = controller.ResolveProfileTemplate("default", p, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hasImageVolume(tmpl.GetVolumes(), "") {
-		t.Errorf("volumes = %v, want no image volume without a runner image", tmpl.GetVolumes())
-	}
-	if got := tmpl.GetContainers()[0].GetCommand(); len(got) != 1 || got[0] != substrate.DefaultGuestCommand {
-		t.Errorf("command = %v, want [%s]", got, substrate.DefaultGuestCommand)
-	}
 }
 
-// hasImageVolume reports whether vols has an image volume of ref, or of any
-// image when ref is empty.
+// hasImageVolume reports whether vols has an image volume of ref.
 func hasImageVolume(vols []*ateapipb.Volume, ref string) bool {
 	for _, v := range vols {
-		if img := v.GetImage(); img != nil && (ref == "" || img.GetReference() == ref) {
+		if img := v.GetImage(); img != nil && img.GetReference() == ref {
 			return true
 		}
 	}

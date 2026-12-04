@@ -15,28 +15,30 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 
 	"github.com/google/ax/internal/install/axdeploy"
 	"github.com/google/ax/internal/install/cluster"
+	"github.com/google/ax/internal/install/executil"
 	installsubstrate "github.com/google/ax/internal/install/substrate"
 )
 
-func formatImageFlagDefault(def, envVar string, required bool) string {
+func formatImageFlagDefault(def, envVar string) string {
 	if def != "" {
 		return fmt.Sprintf("(default: %q)", def)
 	}
-	if required {
-		return fmt.Sprintf("(required, or set $%s)", envVar)
-	}
-	return fmt.Sprintf("(optional, or set $%s)", envVar)
+	return fmt.Sprintf("(required, or set $%s)", envVar)
 }
 
 func localUsage() string {
@@ -55,13 +57,12 @@ Flags:
   --name string                Local cluster name (default: %q)
   --workers int                Number of gVisor worker replicas (default: 1)
   --server-image string        ax-server image reference, tag or @sha256 %s
-  --default-task-image string  Default task image when spec.profile.image is unset %s
-  --runner-volume-image string Runner volume image mounted into tasks; empty runs each image's own runner %s
+  --runner-volume-image string Runner volume image mounted into tasks, tag or @sha256 %s
+  -o, --output string          Output format of status; "json" also reports the container host
   -n, --namespace string       Kubernetes namespace for AX (default: "ax-system")`,
 		cluster.DefaultName,
-		formatImageFlagDefault(axdeploy.DefaultServerImage, "AX_SERVER_IMAGE", true),
-		formatImageFlagDefault(axdeploy.DefaultTaskImage, "AX_DEFAULT_TASK_IMAGE", false),
-		formatImageFlagDefault(axdeploy.DefaultRunnerVolumeImage, "AX_RUNNER_VOLUME_IMAGE", false),
+		formatImageFlagDefault(axdeploy.DefaultServerImage(), "AX_SERVER_IMAGE"),
+		formatImageFlagDefault(axdeploy.DefaultRunnerVolumeImage(), "AX_RUNNER_VOLUME_IMAGE"),
 	)
 }
 
@@ -76,11 +77,9 @@ Flags:
   --context string             Kubernetes context (defaults to active current-context)
   -n, --namespace string       Kubernetes namespace for AX (default: "ax-system")
   --server-image string        ax-server image reference, tag or @sha256 %s
-  --default-task-image string  Default task image when spec.profile.image is unset %s
-  --runner-volume-image string Runner volume image mounted into tasks; empty runs each image's own runner %s`,
-		formatImageFlagDefault(axdeploy.DefaultServerImage, "AX_SERVER_IMAGE", true),
-		formatImageFlagDefault(axdeploy.DefaultTaskImage, "AX_DEFAULT_TASK_IMAGE", false),
-		formatImageFlagDefault(axdeploy.DefaultRunnerVolumeImage, "AX_RUNNER_VOLUME_IMAGE", false),
+  --runner-volume-image string Runner volume image mounted into tasks, tag or @sha256 %s`,
+		formatImageFlagDefault(axdeploy.DefaultServerImage(), "AX_SERVER_IMAGE"),
+		formatImageFlagDefault(axdeploy.DefaultRunnerVolumeImage(), "AX_RUNNER_VOLUME_IMAGE"),
 	)
 }
 
@@ -98,14 +97,14 @@ Flags:
 // Each image may come from a distinct registry, repository, and release cadence.
 type imageFlags struct {
 	serverImage       string
-	defaultTaskImage  string
 	runnerVolumeImage string
 }
 
 func (f *imageFlags) register(fs *flag.FlagSet) {
-	fs.StringVar(&f.serverImage, "server-image", axdeploy.DefaultServerImage, "ax-server container image reference (repo:tag or repo@sha256:...)")
-	fs.StringVar(&f.defaultTaskImage, "default-task-image", axdeploy.DefaultTaskImage, "default task container image when spec.profile.image is unset (repo:tag or repo@sha256:...)")
-	fs.StringVar(&f.runnerVolumeImage, "runner-volume-image", axdeploy.DefaultRunnerVolumeImage, "runner volume image ax-server mounts into task containers; empty runs the runner baked into each task image (repo:tag or repo@sha256:...)")
+	// Keep CLI flag defaults empty so ResolveImageInputs honors $AX_SERVER_IMAGE
+	// and $AX_RUNNER_VOLUME_IMAGE before falling back to release defaults.
+	fs.StringVar(&f.serverImage, "server-image", "", "ax-server container image reference (repo:tag or repo@sha256:...)")
+	fs.StringVar(&f.runnerVolumeImage, "runner-volume-image", "", "runner volume image ax-server mounts into task containers (repo:tag or repo@sha256:...)")
 }
 
 type localFlags struct {
@@ -113,6 +112,7 @@ type localFlags struct {
 	subcmd  string
 	name    string
 	workers int
+	output  string
 	help    bool
 }
 
@@ -132,6 +132,8 @@ func parseLocalArgs(args []string) (localFlags, error) {
 	fs.StringVar(&out.name, "name", cluster.DefaultName, "local cluster name")
 	fs.IntVar(&out.workers, "workers", 1, "worker replicas")
 	out.register(fs)
+	fs.StringVar(&out.output, "o", "", "output format of status: json")
+	fs.StringVar(&out.output, "output", "", "output format of status: json")
 	fs.BoolVar(&out.help, "h", false, "help")
 	fs.BoolVar(&out.help, "help", false, "help")
 
@@ -140,6 +142,12 @@ func parseLocalArgs(args []string) (localFlags, error) {
 	}
 	if fs.NArg() > 0 {
 		return localFlags{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if out.output != "" && out.output != "json" {
+		return localFlags{}, fmt.Errorf("unsupported output format %q (expected: json)", out.output)
+	}
+	if out.output != "" && subcmd != "status" {
+		return localFlags{}, fmt.Errorf("-o is only supported by 'ax local status'")
 	}
 	return out, nil
 }
@@ -164,13 +172,21 @@ func runLocal(axNamespace string, args []string) error {
 	switch parsed.subcmd {
 	case "start":
 		// Fail fast if image inputs are gated before provisioning a Kind cluster.
-		srvImg, taskImg, runnerImg, err := axdeploy.ResolveImageInputs(parsed.serverImage, parsed.defaultTaskImage, parsed.runnerVolumeImage)
+		srvImg, runnerImg, err := axdeploy.ResolveImageInputs(parsed.serverImage, parsed.runnerVolumeImage)
+		if err != nil {
+			return err
+		}
+		// The Substrate that Step 2 installs names the registry that serves the
+		// images of localhost to the cluster.
+		localRegistry, err := installsubstrate.LocalRegistryEndpoint()
 		if err != nil {
 			return err
 		}
 		// Step 1: Provision or resume the local Kind cluster and select its kubeconfig context.
 		info, err := provider.Up(ctx, cluster.UpOptions{
-			Name: parsed.name,
+			Name:          parsed.name,
+			Images:        []string{srvImg, runnerImg},
+			LocalRegistry: localRegistry,
 		})
 		if err != nil {
 			return err
@@ -189,7 +205,6 @@ func runLocal(axNamespace string, args []string) error {
 			KubeContext:       info.KubeContext,
 			Namespace:         axNamespace,
 			ServerImage:       srvImg,
-			DefaultTaskImage:  taskImg,
 			RunnerVolumeImage: runnerImg,
 			Out:               os.Stdout,
 		}); err != nil {
@@ -199,6 +214,11 @@ func runLocal(axNamespace string, args []string) error {
 		return nil
 
 	case "status":
+		if parsed.output == "json" {
+			// Tool download progress goes to stderr, so stdout is only the report.
+			provider.Out = os.Stderr
+			return writeLocalStatusJSON(ctx, os.Stdout, provider.Runner, provider, parsed.name)
+		}
 		st, err := provider.Status(ctx, parsed.name)
 		if err != nil {
 			return err
@@ -280,7 +300,6 @@ func runInstall(kubeContext, axNamespace string, args []string) error {
 		KubeContext:       kubeContext,
 		Namespace:         axNamespace,
 		ServerImage:       parsed.serverImage,
-		DefaultTaskImage:  parsed.defaultTaskImage,
 		RunnerVolumeImage: parsed.runnerVolumeImage,
 		Out:               os.Stdout,
 	})
@@ -304,5 +323,105 @@ func runUninstall(kubeContext, axNamespace string, args []string) error {
 		KubeContext: kubeContext,
 		Namespace:   axNamespace,
 		Out:         os.Stdout,
+	})
+}
+
+// localStatusReport is the output of `ax local status -o json`. AX Studio
+// parses it, so fields are only added, never renamed or removed.
+type localStatusReport struct {
+	Name            string          `json:"name"`
+	Backend         string          `json:"backend"`
+	State           cluster.State   `json:"state"`
+	KubeContext     string          `json:"kubeContext"`
+	Nodes           []string        `json:"nodes"`
+	SubstrateStatus string          `json:"substrateStatus"`
+	AXStatus        string          `json:"axStatus"`
+	Host            localHostReport `json:"host"`
+}
+
+// localHostReport describes the container engine that runs the local cluster,
+// and whether its Linux host (or macOS Linux VM) can run one.
+type localHostReport struct {
+	// Runtime is "docker" or "podman", or "" when no running engine was found.
+	Runtime       string `json:"runtime"`
+	KernelVersion string `json:"kernelVersion"`
+	MemTotalBytes int64  `json:"memTotalBytes"`
+	Rootless      bool   `json:"rootless"`
+	// Error is why `ax local start` would refuse this host; "" if it would not.
+	Error string `json:"error"`
+	// Warning is a problem that does not stop `ax local start`.
+	Warning string `json:"warning"`
+}
+
+// inspectLocalHost reports the container engine and applies the checks that
+// `ax local start` applies before it creates a cluster.
+func inspectLocalHost(ctx context.Context, r executil.Runner, hostOS string) localHostReport {
+	rt, err := executil.ResolveContainerRuntime(ctx, r)
+	if err != nil {
+		return localHostReport{Error: err.Error()}
+	}
+	return inspectContainerHost(ctx, r, rt, hostOS)
+}
+
+// inspectContainerHost is inspectLocalHost for the engine rt.
+func inspectContainerHost(ctx context.Context, r executil.Runner, rt executil.ContainerRuntime, hostOS string) localHostReport {
+	host := localHostReport{Runtime: "docker"}
+	if rt.IsPodman {
+		host.Runtime = "podman"
+	}
+	info, ok := executil.InspectContainerHost(ctx, r, rt)
+	if !ok {
+		return host
+	}
+	host.KernelVersion = info.KernelVersion
+	host.MemTotalBytes = info.MemTotalBytes
+	host.Rootless = info.Rootless
+	var warn bytes.Buffer
+	if err := executil.ValidateContainerHost(info, rt.IsPodman, hostOS, &warn); err != nil {
+		host.Error = err.Error()
+	}
+	host.Warning = strings.TrimSpace(strings.TrimPrefix(warn.String(), "==> Warning: "))
+	return host
+}
+
+// writeLocalStatusJSON writes the report for the local cluster called name.
+// A host with no running container engine is a report, not an error: the
+// cluster is then NotFound and host.error says why.
+func writeLocalStatusJSON(ctx context.Context, out io.Writer, r executil.Runner, provider cluster.Provider, name string) error {
+	host := inspectLocalHost(ctx, r, runtime.GOOS)
+	st := cluster.Status{
+		Name:            "N/A",
+		Backend:         "kind",
+		State:           cluster.StateAbsent,
+		KubeContext:     "N/A",
+		SubstrateStatus: "N/A",
+		AXStatus:        "N/A",
+	}
+	if host.Runtime != "" {
+		var err error
+		if st, err = provider.Status(ctx, name); err != nil {
+			return err
+		}
+		// Report the engine that runs the cluster, which need not be the
+		// preferred one.
+		if st.Runtime.Binary != "" && st.Runtime.IsPodman != (host.Runtime == "podman") {
+			host = inspectContainerHost(ctx, r, st.Runtime, runtime.GOOS)
+		}
+	}
+	nodes := st.Nodes
+	if nodes == nil {
+		nodes = []string{}
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(localStatusReport{
+		Name:            st.Name,
+		Backend:         st.Backend,
+		State:           st.State,
+		KubeContext:     st.KubeContext,
+		Nodes:           nodes,
+		SubstrateStatus: st.SubstrateStatus,
+		AXStatus:        st.AXStatus,
+		Host:            host,
 	})
 }
