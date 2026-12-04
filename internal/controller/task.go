@@ -108,9 +108,13 @@ func (m *TaskManager) Client() *substrate.Client {
 
 func newProbeHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	serverName := os.Getenv("AX_ROUTER_SERVER_NAME")
+	if serverName == "" {
+		serverName = defaultRouterServerName
+	}
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
-		ServerName: defaultRouterServerName,
+		ServerName: serverName,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			cert, err := tls.LoadX509KeyPair(defaultPodIdentityBundleFile, defaultPodIdentityBundleFile)
 			if err != nil {

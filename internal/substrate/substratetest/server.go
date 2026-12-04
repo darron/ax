@@ -197,6 +197,17 @@ func (s *Server) lookupActor(ref *ateapipb.ObjectRef) (*ateapipb.Actor, error) {
 	return actor, nil
 }
 
+func (s *Server) GetAtespace(_ context.Context, req *ateapipb.GetAtespaceRequest) (*ateapipb.Atespace, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name := req.GetAtespace().GetName()
+	atespace, ok := s.atespaces[name]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "atespace %s not found", name)
+	}
+	return proto.Clone(atespace).(*ateapipb.Atespace), nil
+}
+
 func (s *Server) CreateAtespace(_ context.Context, req *ateapipb.CreateAtespaceRequest) (*ateapipb.Atespace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

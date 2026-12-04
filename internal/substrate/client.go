@@ -163,6 +163,19 @@ func (c *Client) Close() error {
 
 // EnsureAtespace creates the atespace if it does not already exist.
 func (c *Client) EnsureAtespace(ctx context.Context, atespace string) error {
+	// Namespace editors can use an existing atespace without the global
+	// permission required to create one. Check existence before creation.
+	_, err := callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
+		return c.control.GetAtespace(ctx, &ateapipb.GetAtespaceRequest{
+			Atespace: &ateapipb.ObjectRef{Name: atespace},
+		})
+	})
+	if err == nil {
+		return nil
+	}
+	if status.Code(err) != codes.NotFound {
+		return fmt.Errorf("getting atespace %s: %w", atespace, err)
+	}
 	req := &ateapipb.CreateAtespaceRequest{
 		Atespace: &ateapipb.Atespace{
 			Metadata: &ateapipb.ResourceMetadata{
@@ -170,7 +183,7 @@ func (c *Client) EnsureAtespace(ctx context.Context, atespace string) error {
 			},
 		},
 	}
-	_, err := callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
+	_, err = callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
 		return c.control.CreateAtespace(ctx, req)
 	})
 	if err != nil && status.Code(err) != codes.AlreadyExists {
