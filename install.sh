@@ -16,50 +16,22 @@
 # AX CLI one-line installer for macOS and Linux.
 #
 # Usage:
-#   curl -fsSL https://github.com/google/ax/releases/latest/download/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/google/ax/main/install.sh | AX_VERSION=v0.4.0-rc.2 sh
 #
 # Environment overrides:
-#   AX_INSTALL_DIR          Target directory for `ax` and `ax-studio` (default: ~/.ax/bin)
+#   AX_INSTALL_DIR          Target directory for `ax` (default: ~/.ax/bin)
 #   AX_GITHUB_REPO          GitHub org/repo for AX CLI releases (default: google/ax)
-#   AX_VERSION              AX CLI release tag (e.g. v0.1.0); empty uses latest release
+#   AX_VERSION              AX release tag (e.g. v0.4.0) to install `ax` from and print the images of;
+#                           empty uses the latest stable release
 #   AX_RELEASE_BASE_URL     Explicit base URL hosting ax_<os>_<arch>.tar.gz and checksums.txt
 #   AX_INSTALL_LOCAL_BIN    Install `ax` from a local prebuilt binary (for CI / offline testing)
-#   AX_STUDIO_GITHUB_REPO   GitHub org/repo for AX Studio releases (default: agentexecutor/studio)
-#   AX_STUDIO_VERSION       AX Studio release tag (default: PINNED_STUDIO_VERSION; never floats to latest)
-#   AX_STUDIO_SHA256        Optional SHA-256 digest override for custom AX_STUDIO_VERSION / AX_STUDIO_BASE_URL
-#   AX_STUDIO_BASE_URL      Explicit base URL hosting ax-studio_<os>_<arch>.tar.gz and checksums.txt
-#   AX_STUDIO_LOCAL_BIN     Install `ax-studio` from a local prebuilt binary
-#   AX_SKIP_STUDIO          Set to "1" to skip installing the `ax-studio` web UI binary
 
 set -eu
-
-# Pinned AX Studio release matching this AX version's v1alpha1 gRPC API.
-# TODO(studio): Populate PINNED_STUDIO_VERSION and pinned_studio_sha256() once
-# agentexecutor/studio publishes its first release, and update them together
-# when cutting an AX release (see docs/releasing.md).
-PINNED_STUDIO_VERSION=""
 
 AX_GITHUB_REPO="${AX_GITHUB_REPO:-google/ax}"
 AX_VERSION="${AX_VERSION:-}"
 AX_RELEASE_BASE_URL="${AX_RELEASE_BASE_URL:-}"
 AX_INSTALL_LOCAL_BIN="${AX_INSTALL_LOCAL_BIN:-}"
-AX_STUDIO_GITHUB_REPO="${AX_STUDIO_GITHUB_REPO:-agentexecutor/studio}"
-AX_STUDIO_VERSION="${AX_STUDIO_VERSION:-$PINNED_STUDIO_VERSION}"
-AX_STUDIO_SHA256="${AX_STUDIO_SHA256:-}"
-AX_STUDIO_BASE_URL="${AX_STUDIO_BASE_URL:-}"
-AX_STUDIO_LOCAL_BIN="${AX_STUDIO_LOCAL_BIN:-}"
-AX_SKIP_STUDIO="${AX_SKIP_STUDIO:-0}"
-
-# Official SHA-256 digests of ax-studio_<os>_<arch>.tar.gz for PINNED_STUDIO_VERSION.
-pinned_studio_sha256() {
-    case "${1}/${2}" in
-        linux/amd64)  printf '%s' "" ;;
-        linux/arm64)  printf '%s' "" ;;
-        darwin/amd64) printf '%s' "" ;;
-        darwin/arm64) printf '%s' "" ;;
-        *)            printf '%s' "" ;;
-    esac
-}
 
 detect_os() {
     _kernel="$(uname -s)"
@@ -140,6 +112,24 @@ verify_checksum() {
     fi
 }
 
+# print_images prints the images of the release at base URL $1, from its
+# images.env asset. A release without one (v0.4.0-rc.2 and earlier) prints
+# nothing.
+print_images() {
+    _images="$(curl -fsSL "${1}/images.env" 2>/dev/null)" || return 0
+    printf '%s\n' "$_images" | awk -F= '
+        $1 == "AX_SERVER_IMAGE"      { s = $2 }
+        $1 == "AX_RUNNER_IMAGE"      { r = $2 }
+        $1 == "AX_RUNNER_VOLUME_REF" { v = $2 }
+        END {
+            if (s == "" && r == "" && v == "") exit
+            print "==> Images of this release:"
+            if (s != "") print "    ax-server         " s
+            if (r != "") print "    ax-runner         " r "  (base image for spec.profile.image)"
+            if (v != "") print "    ax-runner-volume  " v "  (mounted into every task)"
+        }'
+}
+
 install_main() {
     detect_os
     detect_arch
@@ -201,8 +191,9 @@ install_main() {
 
     _ver="$("$_dest" version 2>/dev/null || echo "ax installed")"
     echo "==> Installed ${_ver} at ${_dest}"
-
-    install_studio
+    if [ -z "$AX_INSTALL_LOCAL_BIN" ]; then
+        print_images "$_base"
+    fi
 
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*)
@@ -229,90 +220,14 @@ install_main() {
             echo ""
         fi
     fi
-    echo "Next step — launch AX Studio ('ax studio'), connect to a cluster ('ax ctx'), or start a local sandbox:"
+    echo "Next step: connect to a cluster ('ax ctx') or start a local sandbox:"
     if [ "$_on_path" -eq 1 ]; then
-        echo "  ax local start --server-image <server-img>"
+        echo "  ax local start"
     else
-        echo "  ${_dest} local start --server-image <server-img>"
+        echo "  ${_dest} local start"
     fi
-}
-
-install_studio() {
-    if [ "$AX_SKIP_STUDIO" = "1" ]; then
-        return 0
-    fi
-    _studio_dest="${INSTALL_DIR}/ax-studio"
-
-    if [ -n "$AX_STUDIO_LOCAL_BIN" ]; then
-        if [ ! -f "$AX_STUDIO_LOCAL_BIN" ]; then
-            echo "Warning: AX_STUDIO_LOCAL_BIN '$AX_STUDIO_LOCAL_BIN' does not exist; skipping ax-studio." >&2
-            return 0
-        fi
-        cp "$AX_STUDIO_LOCAL_BIN" "${_studio_dest}.tmp"
-        chmod 0755 "${_studio_dest}.tmp"
-        mv "${_studio_dest}.tmp" "$_studio_dest"
-    else
-        command -v curl >/dev/null 2>&1 || return 0
-        command -v tar >/dev/null 2>&1 || return 0
-
-        if [ -n "$AX_STUDIO_BASE_URL" ]; then
-            _sbase="${AX_STUDIO_BASE_URL%/}"
-        elif [ -n "$AX_STUDIO_VERSION" ]; then
-            _sbase="https://github.com/${AX_STUDIO_GITHUB_REPO}/releases/download/${AX_STUDIO_VERSION}"
-        else
-            # No studio version pinned yet and no explicit override set;
-            # never float to releases/latest because ax-studio must match AX's v1alpha1 API.
-            return 0
-        fi
-
-        _expected_sha="$(printf '%s' "$AX_STUDIO_SHA256" | tr '[:upper:]' '[:lower:]')"
-        if [ -z "$_expected_sha" ] && [ -z "$AX_STUDIO_BASE_URL" ] && \
-           [ "$AX_STUDIO_GITHUB_REPO" = "agentexecutor/studio" ] && \
-           [ "$AX_STUDIO_VERSION" = "$PINNED_STUDIO_VERSION" ]; then
-            _expected_sha="$(pinned_studio_sha256 "$OS" "$ARCH")"
-            if [ -z "$_expected_sha" ]; then
-                echo "Error: no pinned SHA-256 configured for ax-studio ${PINNED_STUDIO_VERSION} (${OS}/${ARCH})." >&2
-                return 1
-            fi
-        fi
-
-        _sasset="ax-studio_${OS}_${ARCH}.tar.gz"
-        _stmp="$(mktemp -d "${TMPDIR:-/tmp}/ax-studio-install.XXXXXX")"
-        if ! curl -fsSL "${_sbase}/${_sasset}" -o "${_stmp}/${_sasset}" 2>/dev/null; then
-            rm -rf "$_stmp"
-            return 0
-        fi
-        if [ -n "$_expected_sha" ]; then
-            _actual_sha="$(sha256_file "${_stmp}/${_sasset}")"
-            if [ "$_expected_sha" != "$_actual_sha" ]; then
-                echo "Error: SHA-256 mismatch for ${_sasset} (expected ${_expected_sha}, got ${_actual_sha})." >&2
-                rm -rf "$_stmp"
-                return 1
-            fi
-        else
-            if ! curl -fsSL "${_sbase}/checksums.txt" -o "${_stmp}/checksums.txt" 2>/dev/null; then
-                rm -rf "$_stmp"
-                return 0
-            fi
-            if ! verify_checksum "${_stmp}/${_sasset}" "$_sasset" "${_stmp}/checksums.txt"; then
-                rm -rf "$_stmp"
-                return 1
-            fi
-        fi
-        tar -xzf "${_stmp}/${_sasset}" -C "$_stmp"
-        if [ ! -f "${_stmp}/ax-studio" ]; then
-            rm -rf "$_stmp"
-            return 1
-        fi
-        chmod 0755 "${_stmp}/ax-studio"
-        mv "${_stmp}/ax-studio" "$_studio_dest"
-        rm -rf "$_stmp"
-    fi
-
-    if [ "$OS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
-        xattr -d com.apple.quarantine "$_studio_dest" >/dev/null 2>&1 || true
-    fi
-    echo "==> Installed ax-studio at ${_studio_dest}"
+    echo ""
+    echo "For a UI, install AX Studio separately: https://github.com/agentexecutor/studio"
 }
 
 if [ "${__INSTALL_SH_SOURCED:-0}" != "1" ]; then

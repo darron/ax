@@ -1,130 +1,77 @@
-# AX — Agent contract
+# Working on AX
 
-The one contract for every coding agent in this repository. `CLAUDE.md` and
-`GEMINI.md` are symlinks to this file.
-
-This file holds only what every task needs: layout, the CI gate, hard rules,
-and an index of skills. Procedures, background, and troubleshooting live in
-`skills/<name>/SKILL.md` — load the relevant one **before** editing.
-
-## What this is
-
-Declarative, Kubernetes-shaped orchestrator for sandboxed agent tasks on
-[Agent Substrate](https://github.com/agent-substrate/substrate). Four
-primitives — `Task`, `Workspace`, `Model`, `Gateway` (`ax.io/v1alpha1`) — and a
-`kubectl`-like CLI. `DESIGN.md` explains why; read it before touching the
-reconciler or server.
+AX is a declarative, Kubernetes-shaped orchestrator for sandboxed agent tasks
+on [Agent Substrate](https://github.com/agent-substrate/substrate): four kinds
+(`Task`, `Workspace`, `Model`, `Gateway`; `ax.io/v1alpha1`) and a `kubectl`-like
+CLI. Read `DESIGN.md` before touching the task manager or server.
 
 ## Layout
 
 ```
-cmd/ax                 CLI (apply/get/describe/ssh/suspend/resume/promote/delete/local/install/uninstall/studio/ctx/tunnel)
-cmd/ax-server          Control plane: gRPC API; provisions, suspends, resumes and deletes task actors directly
-cmd/ax-task-runner     PID 1 inside the sandbox; materializes the Workspace, runs the agent
-deploy/                Canonical postgres.yaml + ax-server.yaml manifests and //go:embed renderers
-internal/apivalidation Manifest admission validation (common, task, workspace, model, gateway); server-side only
-internal/controller    TaskReconciler + WorkspaceManager: Substrate side of task lifecycle and workspace snapshot tags; reconciler_test.go is the test template
-internal/install/      Self-contained local cluster (Kind), Substrate bootstrap, and AX installer/uninstaller
-internal/resources     Kubernetes CPU/memory resource quantity parsing
-internal/server        gRPC handlers
-internal/store/        memory + postgres backends, plus TaskApplier contract (schema.sql and schema.go change together)
-internal/substrate     The only place that talks to the Substrate Control API
-internal/workspace     spec.setup execution (git clone / inline files / skills dir / commands; MCP is read via metadata server)
-internal/{tunnel,guest,metadata}  k8s port-forward, in-sandbox guest client, metadata server
-internal/telemetry     ax-server's OpenTelemetry setup: OTLP traces, metrics, and events (Emit, stdout fallback), Prometheus /metrics (:9090), JSON slog with trace IDs
-internal/telemetry/otelenv  OpenTelemetry rules ax-server and the CLI share: OTEL_*_EXPORTER parsing and the resource
-internal/version       Release version stamped by hack/release, and the matching ghcr.io/google/ax image refs
-internal/axattr        OpenTelemetry attribute names (ax.task.*, and Substrate's ate.* for actor identity)
-pkg/apis/v1alpha1      *.proto (source of truth) -> *.pb.go (generated), types.go (constants + YAML codec)
-test/e2e               Kind-based; compiled by `go test ./...` but self-skips without AX_E2E=true
-install.sh             One-line CLI installer (`releases/latest/download/install.sh`)
-.github/rulesets/      GitHub rulesets as code (source of truth); applied by an admin with hack/apply-rulesets.sh (docs/rulesets.md)
-hack/                  E2E provisioning, Substrate manifest sync, and multi-arch image scripts; apply-rulesets.sh; tools/<name>/go.mod pins buf (`make generate`) and golangci-lint (`make verify`)
-hack/release/          Release scripts run by .github/workflows/release.yml on a vX.Y.Z tag (docs/releasing.md)
-docs/                  manifests.md is the user-facing API reference; local_installer.md walks through ax local / ax install / ax promote / ax studio
-skills/                Developer skills (SKILL.md format). .agents/skills, .claude/skills, and .gemini/skills symlink here.
+cmd/ax                  CLI
+cmd/ax-server           Control plane (gRPC API, task actor lifecycle)
+cmd/ax-runner, runner/  PID 1 in the sandbox: sets up the Workspace, supervises the agent
+client/                 Public Go client (alpha)
+pkg/apis/v1alpha1       API: *.proto (source) -> *.pb.go (generated), types.go (YAML codec)
+internal/apivalidation  Server-side manifest admission
+internal/controller     Task and workspace lifecycle on Substrate
+internal/server         gRPC handlers
+internal/store          memory + postgres backends
+internal/substrate      The only client of the Substrate Control API
+internal/install        ax local / ax install: Kind cluster, Substrate bootstrap
+internal/workspace      spec.setup: git, files, skills, commands
+internal/metadata, internal/guest  In-sandbox metadata server and guest services
+deploy/                 Canonical ax-server + postgres manifests (embedded)
+test/e2e                Kind-based E2E; skips unless AX_E2E=true
+docs/manifests.md       User-facing API reference
 ```
 
-## Build / test (verified; this is what CI runs)
+## Build and test
+
+CI runs exactly this:
 
 ```bash
-export GOTOOLCHAIN=auto          # go.mod wants 1.27.1; older local Go auto-downloads it
-make verify                      # make generate, go mod tidy, go fmt, golangci-lint (CI asserts no diff)
-go build ./cmd/ax ./cmd/ax-server ./cmd/ax-task-runner
-go test ./...                    # ~25 s, 28 packages with tests; Postgres + E2E tiers self-skip
+make verify               # generate, tidy, fmt, golangci-lint; CI fails on any diff
+go build ./cmd/ax ./cmd/ax-server ./cmd/ax-runner
+go test ./...             # E2E tiers self-skip
 ```
 
-Opt-in tiers:
-- **Postgres store**: set `AX_TEST_POSTGRES_URL='postgres://ax:ax@localhost:5432/ax?sslmode=disable'` (CI runs `postgres:17-alpine`) and run `go test -count=1 ./internal/store/postgres/...`.
-- **E2E**: `make test-e2e` (or `make test-e2e E2E_ARGS='-test.run TestE2E_ModelCRUD'`; see `test/e2e/README.md`).
+Opt-in tiers (`docs/development.md`, `test/e2e/README.md`):
+
+- Postgres: `AX_TEST_POSTGRES_URL=postgres://ax:ax@localhost:5432/ax?sslmode=disable go test -count=1 ./internal/store/postgres/...`
+- E2E: `make test-e2e`
+- Local install: `make test-local-install`
 
 ## Rules
 
-Each rule below is enforced by code, CI, or `CONTRIBUTING.md`; the cited
-location is where to look. How-to lives in the skills.
+- **Generated code.** `*.pb.go` and the `zz_generated.validation.go` files are
+  generated; edit the `.proto` or `.validation-extensions.yaml` and run
+  `make generate`.
+- **New API fields** go in the kind's `.proto` (shared messages in
+  `common.proto`), get mapped in `types.go`, get validated with `+k8s:` tags or
+  in `internal/apivalidation`, and get documented in `docs/manifests.md`.
+- **Postgres schema.** `schema.sql` and `schema.go` in `internal/store/postgres`
+  change together.
+- **Substrate.** Only `internal/substrate/client.go` constructs a Control API
+  client; add new calls there. Unit tests use the in-process fakes
+  (`mockControlServer` in `internal/controller/task_test.go`,
+  `internal/substrate/substratetest`). Load `/substrate` first.
+- **Images** in `profile.image` must be digest-pinned; Substrate rejects tags.
+- **`ax ssh`** works only when the task sets `spec.debug: true`.
+- **License header.** Every `.go`, `.sh`, `Makefile`, and `Dockerfile` carries
+  the Apache-2.0 header (copy it from `Makefile`).
 
-**A. Correctness**
-- `pkg/apis/v1alpha1/*.proto` are the source of truth: `ax.proto` is the `AX`
-  service, and the messages are in `common.proto`, `task.proto`,
-  `workspace.proto`, `model.proto`, and `gateway.proto`. `*.pb.go` are
-  generated (`DO NOT EDIT` headers); run `make generate` after editing a
-  `.proto`. Imports are repo-root-relative, except `google/rpc/status.proto`
-  (`buf.build/googleapis/googleapis`, pinned in `buf.lock`) and Agent
-  Substrate's `api/ateapi/v1/ateapi.proto` (`make generate` links that module
-  from the Go module cache into `.tmp/buf/substrate` for `buf.yaml`).
-  `.tmp/substrate` is the E2E scripts' Substrate clone.
-- `internal/store/postgres/schema.go` loads `schema.sql`; change them together.
+## Skills
 
-**B. Agent Substrate** (details: `/substrate`)
-- `internal/substrate/client.go` is the only non-test file that constructs
-  `ateapipb.NewControlClient`; new Control API calls go there.
-- `api.ate-system.svc`, `atenet-router.ate-system.svc`, and namespace
-  `ate-system` are hard-coded across 16 files (list in `/substrate`).
-- Substrate rejects tag-only images; `profile.image` must be
-  digest-pinned (`docs/manifests.md`, `TemplateCreationFailed`).
-- Guest services (`ax ssh`) are served only when `spec.debug` is true
-  (`internal/metadata/server.go`, `cmd/ax/main.go`).
-- Unit tests run against in-process fakes: `mockControlServer`
-  (`internal/controller/reconciler_test.go`) and `internal/substrate/substratetest`
-  (`internal/server/server_test.go`, `cmd/ax/main_test.go`).
-- `go.mod` has no `replace` directive; E2E installs Substrate at the `go.mod`
-  version (`hack/setup-e2e-kind.sh`).
+Load the matching skill before editing:
 
-**C. API surface**
-- A `Task`/`Workspace`/`Model`/`Gateway` field is defined in that kind's
-  `.proto` file (shared messages in `common.proto`), mapped in `types.go`,
-  validated in `internal/apivalidation`, and documented in `docs/manifests.md`.
+| Skill | Load when |
+|---|---|
+| `/substrate` | Touching `internal/substrate`, `internal/install`, `internal/guest`, `internal/metadata`, or any `ate-system` address; bumping Substrate; triaging E2E |
 
-**D. Hygiene**
-- CI runs `make verify` and fails if it changes a file (stale generated code,
-  untidy `go.mod`/`go.sum`, unformatted Go) or golangci-lint reports a finding
-  (`.github/workflows/go.yml`, `.golangci.yaml`).
-- Every checked-in `.go`, `.sh`, `Makefile`, and `Dockerfile` carries the
-  Apache-2.0 header (copy from `Makefile`).
+Skills live in `skills/<name>/SKILL.md`. Add a row here when you add one.
 
-**E. Process** (`CONTRIBUTING.md`, `.github/rulesets/`)
-- One approving review + green `build-and-test` to merge; a push after
-  approval needs a fresh approval. Assign yourself to the issue or PR you pick up.
-- Rulesets are edited only through `.github/rulesets/*.json`, never in the
-  GitHub UI alone; `.github/workflows/rulesets.yml` fails daily on drift.
+## Done means
 
-## Skills — load before coding
-
-| Area | Skill | When to load |
-|---|---|---|
-| Substrate | `/substrate` | Touching `internal/substrate`, `internal/install`, `internal/guest`, `internal/metadata`; bumping Substrate; any `ate-system` address; triaging E2E |
-| Contract sync | `/sync-contract` | After any code change, before declaring done: verify `AGENTS.md` and `skills/` still match the code |
-
-Conventions: one directory per skill, `skills/<name>/SKILL.md`, frontmatter
-`name` + `description` (one sentence what, one sentence when — it is routing
-text, not documentation; long bodies split into `references/`). Agent-local
-roots (`.agents/`, `.claude/`, `.gemini/`) only symlink to `skills/`; never put
-skill source there. Adding a skill means adding a row above.
-
-## Definition of done
-
-1. The three CI commands above pass locally.
-2. Postgres or E2E tier passes if you touched `internal/store/postgres` or
-   the E2E paths.
-3. `/sync-contract` has been run against your diff so `AGENTS.md` and `skills/`
-   stay in sync with the code.
+1. `make verify`, the build, and `go test ./...` pass.
+2. The Postgres, E2E, or local install tier passes if you touched that area.

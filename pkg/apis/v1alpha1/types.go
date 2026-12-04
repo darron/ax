@@ -34,10 +34,7 @@ const (
 	KindModel     = "Model"
 	KindGateway   = "Gateway"
 
-	DefaultAtespace = "default"
-	// TODO: DefaultTaskImage has no @sha256 digest and points to a private repo,
-	// so Substrate rejects it unless overridden via --default-task-image / AX_DEFAULT_TASK_IMAGE.
-	DefaultTaskImage       = "gcr.io/ax-substrate/ate-images/ax-task-runner"
+	DefaultAtespace        = "default"
 	DefaultSystemNamespace = "ax-system"
 )
 
@@ -51,10 +48,9 @@ const (
 	ConditionWorkspaceReady = "WorkspaceReady"
 )
 
-// TODO(jbd): ReasonAtespaceCreationFailed, ReasonSubstrateUnavailable,
-// ReasonActorNotFound, ReasonActorCreationFailed, ReasonActorResumeFailed
-// are invalid states. These should be returned as errors, shouldn't be
-// leaking as state.
+// TODO(jbd): ReasonAtespaceCreationFailed, ReasonActorNotFound,
+// ReasonActorCreationFailed, ReasonActorResumeFailed are invalid states.
+// These should be returned as errors, shouldn't be leaking as state.
 
 // Condition reasons reported on Ready and WorkspaceReady conditions.
 const (
@@ -64,37 +60,25 @@ const (
 	// ReasonWorkspaceInitializing: Ready is False; the actor is running but
 	// the workspace is still being set up.
 	ReasonWorkspaceInitializing = "WorkspaceInitializing"
-	// ReasonSubstrateUnavailable: Agent Substrate could not be reached. Ready
-	// is False with state Queued while provisioning, or Unknown while reading
-	// the actor.
-	ReasonSubstrateUnavailable = "SubstrateUnavailable"
 	// ReasonActorNotFound: Ready is False; the task's actor was removed
 	// outside AX.
 	ReasonActorNotFound = "ActorNotFound"
-	// ReasonAtespaceCreationFailed: Ready is False; the atespace could not be
-	// created on Agent Substrate.
+
+	// Reasons reported on a Workspace's SetupComplete and SnapshotReady
+	// conditions: the step of preparing the Workspace that failed.
 	ReasonAtespaceCreationFailed = "AtespaceCreationFailed"
-	// ReasonInvalidResources: Ready is False; spec.profile.resources is invalid.
-	ReasonInvalidResources = "InvalidResources"
-	// ReasonTemplateCreationFailed: Ready is False; Agent Substrate rejected
-	// the task's ActorTemplate, for example because of its image.
 	ReasonTemplateCreationFailed = "TemplateCreationFailed"
-	// ReasonActorCreationFailed: Ready is False; the actor could not be
-	// created.
-	ReasonActorCreationFailed = "ActorCreationFailed"
-	// ReasonGatewayBindingFailed: Ready is False; the task could not get its
-	// gateway's rules, for example because Agent Substrate rejected one.
-	ReasonGatewayBindingFailed = "GatewayBindingFailed"
-	// ReasonActorResumeFailed: Ready is False; the actor could not be resumed.
-	ReasonActorResumeFailed = "ActorResumeFailed"
+	ReasonActorCreationFailed    = "ActorCreationFailed"
+	ReasonGatewayBindingFailed   = "GatewayBindingFailed"
+	ReasonActorResumeFailed      = "ActorResumeFailed"
 
 	// Actor lifecycle reasons reported on Ready when the actor is not running.
-	ReasonResuming    = "Resuming"
-	ReasonSuspending  = "Suspending"
-	ReasonSuspended   = "Suspended"
-	ReasonFailed      = "Failed"
-	ReasonTerminating = "Terminating"
-	ReasonUnknown     = "Unknown"
+	ReasonResuming       = "Resuming"
+	ReasonSuspending     = "Suspending"
+	ReasonSuspended      = "Suspended"
+	ReasonSandboxCrashed = "SandboxCrashed"
+	ReasonTerminating    = "Terminating"
+	ReasonUnknown        = "Unknown"
 
 	// ReasonSetupComplete: WorkspaceReady is True.
 	ReasonSetupComplete = "SetupComplete"
@@ -130,20 +114,6 @@ const (
 	WorkspaceReasonSnapshotTagFailed = "SnapshotTagFailed"
 )
 
-// IsAXTaskState reports whether state describes the control plane's own stored
-// state on a task (queued for provisioning/retry, or terminal) rather than a
-// live state derived from the task's actor on Agent Substrate.
-func IsAXTaskState(state TaskState) bool {
-	switch state {
-	case TaskState_TASK_STATE_QUEUED,
-		TaskState_TASK_STATE_COMPLETED,
-		TaskState_TASK_STATE_FAILED,
-		TaskState_TASK_STATE_CANCELLED:
-		return true
-	}
-	return false
-}
-
 // FormatTaskState returns a human-readable state label for CLI display. A task
 // with metadata.delete_time set is reported as "Terminating".
 func FormatTaskState(task *Task) string {
@@ -151,24 +121,20 @@ func FormatTaskState(task *Task) string {
 		return ReasonTerminating
 	}
 	switch task.GetStatus().GetState() {
-	case TaskState_TASK_STATE_IDLE:
-		return "Idle"
-	case TaskState_TASK_STATE_WORKING:
-		return "Working"
-	case TaskState_TASK_STATE_REQUIRES_ACTION:
-		return "RequiresAction"
-	case TaskState_TASK_STATE_COMPLETED:
-		return "Completed"
-	case TaskState_TASK_STATE_FAILED:
-		return "Failed"
-	case TaskState_TASK_STATE_CANCELLED:
-		return "Cancelled"
-	case TaskState_TASK_STATE_QUEUED:
-		return "Queued"
-	case TaskState_TASK_STATE_SUSPENDED:
-		return "Suspended"
+	case TaskState_TASK_STATE_RESUMING:
+		return "Resuming"
+	case TaskState_TASK_STATE_RUNNING:
+		return "Running"
 	case TaskState_TASK_STATE_SUSPENDING:
 		return "Suspending"
+	case TaskState_TASK_STATE_SUSPENDED:
+		return "Suspended"
+	case TaskState_TASK_STATE_CRASHED:
+		return "Crashed"
+	case TaskState_TASK_STATE_DELETING:
+		return "Deleting"
+	case TaskState_TASK_STATE_REVERTING:
+		return "Reverting"
 	default:
 		return ReasonUnknown
 	}
@@ -373,10 +339,24 @@ const DefaultWorkspacePath = "/workspace"
 const EgressTrustBundlePath = "/run/ate/egress-trust-bundle/trust-bundle.pem"
 
 // RunnerMountPath is where the runner volume image (Dockerfile.runner-volume)
-// is mounted read-only in a task's container when ax-server is configured with
-// one; the container then runs RunnerMountPath/ax-task-runner. It is not /ax,
-// because the runner writes its own state there.
+// is mounted read-only in a task's container, which runs
+// RunnerMountPath/ax-runner. It is not /ax, because the runner writes its own
+// state there.
 const RunnerMountPath = "/opt/ax"
+
+// The runner's endpoints on its probe port (80), where ax-server pushes work
+// after it resumes an actor that started from a shared ActorTemplate.
+// /readyz?check=workspace then reports the outcome: 503 while the work is
+// pending, 200 once the workspace is ready, and 500 with the reason when setup
+// failed.
+const (
+	// RunnerSetupPath takes a Workspace as YAML and runs its spec.setup. It is
+	// how a temporary workspace setup actor is told what to prepare.
+	RunnerSetupPath = "/runner/v1alpha1/setup"
+	// RunnerTaskPath takes a Task as YAML, followed by its bound Workspace as a
+	// second YAML document when it binds one, and runs the task.
+	RunnerTaskPath = "/runner/v1alpha1/task"
+)
 
 // WorkspacePath returns the task command's working directory: the bound
 // workspace's path when set, otherwise DefaultWorkspacePath.

@@ -23,41 +23,30 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/substrate/substratetest"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
-type fakeSetupCoordinator struct {
-	calls        atomic.Int32
-	active       atomic.Int32
-	registerHook func(ctx context.Context, atespace, setupActor, actorUID string, ws *v1alpha1.Workspace) error
-	fn           func(ctx context.Context, atespace, setupActor string) error
+type fakeSetupRunner struct {
+	calls atomic.Int32
+	fn    func(ctx context.Context, atespace, setupActor string) error
 }
 
-func (f *fakeSetupCoordinator) RegisterSetup(ctx context.Context, atespace, setupActor, actorUID string, ws *v1alpha1.Workspace) error {
-	f.active.Add(1)
-	if f.registerHook != nil {
-		return f.registerHook(ctx, atespace, setupActor, actorUID, ws)
-	}
-	return nil
-}
+// testImage is the image test Workspaces with setup steps run in.
+const testImage = "ghcr.io/org/workspace@sha256:111"
 
-func (f *fakeSetupCoordinator) AwaitSetup(ctx context.Context, atespace, setupActor string) error {
+func testProfile() *v1alpha1.Profile { return &v1alpha1.Profile{Image: testImage} }
+
+func (f *fakeSetupRunner) RunSetup(ctx context.Context, atespace, setupActor string, _ *v1alpha1.Workspace) error {
 	f.calls.Add(1)
 	if f.fn != nil {
 		return f.fn(ctx, atespace, setupActor)
 	}
-	return nil
-}
-
-func (f *fakeSetupCoordinator) DeleteSetup(context.Context, string, string) error {
-	f.active.Add(-1)
 	return nil
 }
 
@@ -71,7 +60,7 @@ func TestWorkspaceTagName(t *testing.T) {
 	short1 := controller.WorkspaceTagName(uid1, tpl1, 1)
 	short2 := controller.WorkspaceTagName(uid1, tpl2, 1)
 	refreshed := controller.WorkspaceTagName(uid1, tpl1, 12)
-	if err := apivalidation.ValidateName(short1); err != nil {
+	if err := content.IsDNS1123Label(short1); len(err) > 0 {
 		t.Fatalf("short tag %q invalid: %v", short1, err)
 	}
 	if !strings.HasSuffix(short1, "-r1") || !strings.HasSuffix(refreshed, "-r12") {
@@ -84,10 +73,10 @@ func TestWorkspaceTagName(t *testing.T) {
 
 	tag1 := controller.WorkspaceTagName(uid1, tpl1, 1)
 	tag2 := controller.WorkspaceTagName(uid2, tpl1, math.MaxUint64)
-	if err := apivalidation.ValidateName(tag1); err != nil {
+	if err := content.IsDNS1123Label(tag1); len(err) > 0 {
 		t.Fatalf("tag1 %q invalid: %v", tag1, err)
 	}
-	if err := apivalidation.ValidateName(tag2); err != nil {
+	if err := content.IsDNS1123Label(tag2); len(err) > 0 {
 		t.Fatalf("tag2 %q invalid at MaxUint64: %v", tag2, err)
 	}
 	if controller.WorkspaceTagPrefix(uid1) == controller.WorkspaceTagPrefix(uid2) {
@@ -114,28 +103,32 @@ func TestNeedsPrewarmSnapshot(t *testing.T) {
 		{
 			name: "setup_git",
 			spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Git: []*v1alpha1.GitRepo{{Repo: "https://github.com/org/repo.git"}}},
+				Profile: testProfile(),
+				Setup:   &v1alpha1.WorkspaceSetup{Git: []*v1alpha1.GitRepo{{Repo: "https://github.com/org/repo.git"}}},
 			},
 			want: true,
 		},
 		{
 			name: "setup_files",
 			spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Files: []*v1alpha1.File{{Path: "AGENTS.md", Content: "hi"}}},
+				Profile: testProfile(),
+				Setup:   &v1alpha1.WorkspaceSetup{Files: []*v1alpha1.File{{Path: "AGENTS.md", Content: "hi"}}},
 			},
 			want: true,
 		},
 		{
 			name: "setup_skills",
 			spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Skills: &v1alpha1.SkillsConfig{Path: ".ax/skills"}},
+				Profile: testProfile(),
+				Setup:   &v1alpha1.WorkspaceSetup{Skills: &v1alpha1.SkillsConfig{Path: ".ax/skills"}},
 			},
 			want: true,
 		},
 		{
 			name: "setup_commands",
 			spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"npm ci"}},
+				Profile: testProfile(),
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"npm ci"}},
 			},
 			want: true,
 		},
@@ -150,9 +143,9 @@ func TestNeedsPrewarmSnapshot(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			sub := substratetest.NewServer(t)
-			coord := &fakeSetupCoordinator{}
+			coord := &fakeSetupRunner{}
 			mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-				SetupCoordinator: coord,
+				SetupRunner: coord,
 			})
 			st, err := mgr.Prepare(t.Context(), &v1alpha1.Workspace{
 				Metadata: &v1alpha1.ObjectMeta{Name: "ws", Atespace: "default", Uid: "uid-ws"},
@@ -173,24 +166,18 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 	sub := substratetest.NewServer(t)
 
 	var (
-		registeredBeforeResume atomic.Bool
-		sawGatewayPolicy       atomic.Bool
+		ranInResumedActor atomic.Bool
+		sawGatewayPolicy  atomic.Bool
 	)
-	coord := &fakeSetupCoordinator{
-		registerHook: func(ctx context.Context, atespace, setupActor, actorUID string, _ *v1alpha1.Workspace) error {
-			if err := apivalidation.ValidateName(setupActor); err != nil {
+	coord := &fakeSetupRunner{
+		fn: func(ctx context.Context, atespace, setupActor string) error {
+			if err := content.IsDNS1123Label(setupActor); len(err) > 0 {
 				t.Errorf("invalid setup actor name %q: %v", setupActor, err)
 			}
-			if actorUID == "" {
-				t.Errorf("RegisterSetup(%q) received empty actorUID", setupActor)
-			}
 			actor, err := sub.Client().GetActor(ctx, atespace, setupActor)
-			if err == nil && actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
-				registeredBeforeResume.Store(true)
+			if err == nil && actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING {
+				ranInResumedActor.Store(true)
 			}
-			return nil
-		},
-		fn: func(_ context.Context, atespace, setupActor string) error {
 			if _, ok := sub.EgressPolicy(atespace, setupActor); ok {
 				sawGatewayPolicy.Store(true)
 			}
@@ -198,9 +185,8 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 		},
 	}
 	mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-		SetupCoordinator: coord,
-		DefaultTaskImage: "ghcr.io/org/default-task@sha256:111",
-		RunnerImage:      "ghcr.io/org/runner@sha256:222",
+		SetupRunner: coord,
+		RunnerImage: "ghcr.io/org/runner@sha256:222",
 	})
 
 	// 1. MCP-only workspace jumps straight to Ready without running a setup actor.
@@ -222,6 +208,7 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 	ws := &v1alpha1.Workspace{
 		Metadata: &v1alpha1.ObjectMeta{Name: "payments", Atespace: "default", Uid: "uid-payments"},
 		Spec: &v1alpha1.WorkspaceSpec{
+			Profile: testProfile(),
 			Setup: &v1alpha1.WorkspaceSetup{
 				Commands: []string{"npm ci"},
 				Gateway:  &v1alpha1.GatewayRef{Name: "build-gw"},
@@ -240,14 +227,11 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 	if err != nil || st.GetPhase() != v1alpha1.WorkspacePhaseReady {
 		t.Fatalf("Prepare(payments) = (%+v, %v), want Ready", st, err)
 	}
-	if !registeredBeforeResume.Load() {
-		t.Error("RegisterSetup was not called before ResumeActor")
+	if !ranInResumedActor.Load() {
+		t.Error("RunSetup was not called after ResumeActor")
 	}
 	if !sawGatewayPolicy.Load() {
-		t.Error("setup actor did not have setupGateway egress policy bound during AwaitSetup")
-	}
-	if got := coord.active.Load(); got != 0 {
-		t.Errorf("active setup records after Prepare = %d, want 0 (DeleteSetup not called)", got)
+		t.Error("setup actor did not have setupGateway egress policy bound during RunSetup")
 	}
 	conds := st.GetConditions()
 	if len(conds) != 2 ||
@@ -256,7 +240,7 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 		t.Fatalf("conditions = %+v, want SetupComplete=True and SnapshotReady=True", conds)
 	}
 	if coord.calls.Load() != 1 {
-		t.Fatalf("AwaitSetup calls = %d, want 1", coord.calls.Load())
+		t.Fatalf("RunSetup calls = %d, want 1", coord.calls.Load())
 	}
 	actors, err := sub.Client().ListActors(ctx, "default")
 	if err != nil || len(actors) != 0 {
@@ -264,12 +248,12 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 	}
 
 	// Warm hit on default profile does not run another setup actor.
-	defaultTag, err := mgr.EnsureSnapshotTag(ctx, ws, nil, gw)
+	defaultTag, err := mgr.EnsureSnapshotTag(ctx, ws, ws.GetSpec().GetProfile(), gw)
 	if err != nil || defaultTag == "" {
 		t.Fatalf("EnsureSnapshotTag(warm hit) = (%q, %v)", defaultTag, err)
 	}
 	if coord.calls.Load() != 1 {
-		t.Fatalf("warm hit ran AwaitSetup again: calls = %d", coord.calls.Load())
+		t.Fatalf("warm hit ran RunSetup again: calls = %d", coord.calls.Load())
 	}
 
 	// If an incomplete tag (unset Snapshot or PENDING state) was stranded by an
@@ -279,7 +263,7 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 		Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: defaultTag},
 		Status:   &ateapipb.TagStatus{},
 	})
-	if _, err := mgr.EnsureSnapshotTag(ctx, ws, nil, gw); err != nil {
+	if _, err := mgr.EnsureSnapshotTag(ctx, ws, ws.GetSpec().GetProfile(), gw); err != nil {
 		t.Fatalf("EnsureSnapshotTag(rebuild unset snapshot tag): %v", err)
 	}
 	if coord.calls.Load() != 2 {
@@ -294,7 +278,7 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 			},
 		},
 	})
-	if _, err := mgr.EnsureSnapshotTag(ctx, ws, nil, gw); err != nil {
+	if _, err := mgr.EnsureSnapshotTag(ctx, ws, ws.GetSpec().GetProfile(), gw); err != nil {
 		t.Fatalf("EnsureSnapshotTag(rebuild pending tag): %v", err)
 	}
 	if coord.calls.Load() != 3 {
@@ -321,20 +305,23 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 		}
 	}
 	if coord.calls.Load() != 4 {
-		t.Fatalf("AwaitSetup calls after 8 concurrent cold misses = %d, want 4", coord.calls.Load())
+		t.Fatalf("RunSetup calls after 8 concurrent cold misses = %d, want 4", coord.calls.Load())
 	}
 
 	// Prepare an unrelated workspace to ensure Delete("uid-payments") leaves its tag intact.
 	otherWS := &v1alpha1.Workspace{
 		Metadata: &v1alpha1.ObjectMeta{Name: "payments-other", Atespace: "default", Uid: "uid-payments-other"},
-		Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
+		Spec: &v1alpha1.WorkspaceSpec{
+			Profile: testProfile(),
+			Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
+		},
 	}
 	if _, err := mgr.Prepare(ctx, otherWS, nil); err != nil {
 		t.Fatalf("Prepare(payments-other): %v", err)
 	}
 
-	// Verify DefaultTaskImage was used for the template created when profile.image is omitted.
-	_, expectedTplName, _, err := controller.ResolveProfileTemplate("default", nil, "ghcr.io/org/default-task@sha256:111", "ghcr.io/org/runner@sha256:222")
+	// Verify the template was created from Workspace.spec.profile.image.
+	_, expectedTplName, _, err := controller.ResolveProfileTemplate("default", otherWS.GetSpec().GetProfile(), "ghcr.io/org/runner@sha256:222")
 	if err != nil {
 		t.Fatalf("ResolveProfileTemplate: %v", err)
 	}
@@ -342,8 +329,8 @@ func TestWorkspaceManager_PrepareCoalesceAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetActorTemplate(%s): %v", expectedTplName, err)
 	}
-	if got := tpl.GetContainers()[0].GetImage(); got != "ghcr.io/org/default-task@sha256:111" {
-		t.Errorf("template image = %q, want DefaultTaskImage", got)
+	if got := tpl.GetContainers()[0].GetImage(); got != testImage {
+		t.Errorf("template image = %q, want %q", got, testImage)
 	}
 
 	// 4. Delete("uid-payments") removes both the eager default tag and the lazy override tag,
@@ -369,7 +356,7 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 			seenActors []string
 			attempt    atomic.Int32
 		)
-		coord := &fakeSetupCoordinator{
+		coord := &fakeSetupRunner{
 			fn: func(_ context.Context, _, setupActor string) error {
 				mu.Lock()
 				seenActors = append(seenActors, setupActor)
@@ -381,12 +368,12 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 			},
 		}
 		mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-			SetupCoordinator: coord,
+			SetupRunner:      coord,
 			MaxSetupAttempts: 2,
 		})
 		st, err := mgr.Prepare(ctx, &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "flaky-ws", Atespace: "default", Uid: "uid-flaky"},
-			Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"git fetch"}}},
+			Spec:     &v1alpha1.WorkspaceSpec{Profile: testProfile(), Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"git fetch"}}},
 		}, nil)
 		if err != nil || st.GetPhase() != v1alpha1.WorkspacePhaseReady || coord.calls.Load() != 2 {
 			t.Fatalf("Prepare(flaky) = (%+v, %v), calls=%d, want Ready after 2 attempts", st, err, coord.calls.Load())
@@ -397,26 +384,23 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 		if !strings.HasPrefix(seenActors[0], controller.SetupActorPrefix) {
 			t.Errorf("setup actor name %q missing %s prefix", seenActors[0], controller.SetupActorPrefix)
 		}
-		if got := coord.active.Load(); got != 0 {
-			t.Errorf("active setup records after retries = %d, want 0", got)
-		}
 	})
 
 	t.Run("setup_failure_marks_failed_and_cleans_up_actor", func(t *testing.T) {
 		ctx := t.Context()
 		sub := substratetest.NewServer(t)
-		coord := &fakeSetupCoordinator{
+		coord := &fakeSetupRunner{
 			fn: func(context.Context, string, string) error {
 				return errors.New("npm ERR! code E404")
 			},
 		}
 		mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-			SetupCoordinator: coord,
+			SetupRunner:      coord,
 			MaxSetupAttempts: 2,
 		})
 		ws := &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "broken-ws", Atespace: "default", Uid: "uid-broken"},
-			Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"npm ci"}}},
+			Spec:     &v1alpha1.WorkspaceSpec{Profile: testProfile(), Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"npm ci"}}},
 		}
 		st, err := mgr.Prepare(ctx, ws, nil)
 		if err == nil {
@@ -439,14 +423,15 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 		sub.SetErrors(substratetest.Errors{
 			CreateEgressPolicy: status.Error(codes.InvalidArgument, "invalid hostname wildcard"),
 		})
-		coord := &fakeSetupCoordinator{}
+		coord := &fakeSetupRunner{}
 		mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-			SetupCoordinator: coord,
+			SetupRunner:      coord,
 			MaxSetupAttempts: 3,
 		})
 		ws := &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "bad-gw-ws", Atespace: "default", Uid: "uid-bad-gw"},
 			Spec: &v1alpha1.WorkspaceSpec{
+				Profile: testProfile(),
 				Setup: &v1alpha1.WorkspaceSetup{
 					Commands: []string{"true"},
 					Gateway:  &v1alpha1.GatewayRef{Name: "bad-gw"},
@@ -471,7 +456,7 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 		ctx := t.Context()
 		sub := substratetest.NewServer(t)
 		mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-			SetupCoordinator: &fakeSetupCoordinator{},
+			SetupRunner: &fakeSetupRunner{},
 		})
 		ws := &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "missing-tpl-ws", Atespace: "default", Uid: "uid-missing-tpl"},
@@ -496,12 +481,12 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 			CreateTag: status.Error(codes.InvalidArgument, "tag quota exceeded"),
 		})
 		mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-			SetupCoordinator: &fakeSetupCoordinator{},
+			SetupRunner:      &fakeSetupRunner{},
 			MaxSetupAttempts: 1,
 		})
 		ws := &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "tag-fail-ws", Atespace: "default", Uid: "uid-tag-fail"},
-			Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
+			Spec:     &v1alpha1.WorkspaceSpec{Profile: testProfile(), Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
 		}
 		st, err := mgr.Prepare(ctx, ws, nil)
 		if err == nil || st.GetPhase() != v1alpha1.WorkspacePhaseFailed {
@@ -523,11 +508,11 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 			CreateAtespace: status.Error(codes.DeadlineExceeded, "control plane timeout"),
 		})
 		mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-			SetupCoordinator: &fakeSetupCoordinator{},
+			SetupRunner: &fakeSetupRunner{},
 		})
 		ws := &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "transient-ws", Atespace: "default", Uid: "uid-transient"},
-			Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
+			Spec:     &v1alpha1.WorkspaceSpec{Profile: testProfile(), Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
 		}
 		st, err := mgr.Prepare(ctx, ws, nil)
 		if err == nil || st.GetPhase() != v1alpha1.WorkspacePhasePreparing {
@@ -541,14 +526,14 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 		sub.SetErrors(substratetest.Errors{
 			CreateTag: status.Error(codes.Canceled, "context canceled"),
 		})
-		coord := &fakeSetupCoordinator{}
+		coord := &fakeSetupRunner{}
 		mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-			SetupCoordinator: coord,
+			SetupRunner:      coord,
 			MaxSetupAttempts: 2,
 		})
 		ws := &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "grpc-canceled-ws", Atespace: "default", Uid: "uid-grpc-canceled"},
-			Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
+			Spec:     &v1alpha1.WorkspaceSpec{Profile: testProfile(), Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
 		}
 		st, err := mgr.Prepare(ctx, ws, nil)
 		if err == nil || status.Code(err) != codes.Canceled {
@@ -558,7 +543,7 @@ func TestWorkspaceManager_RetriesAndFailures(t *testing.T) {
 			t.Fatalf("Prepare(grpc canceled) phase = %q, want Preparing", st.GetPhase())
 		}
 		if coord.calls.Load() != 1 {
-			t.Errorf("AwaitSetup calls = %d, want 1 (should not retry after Canceled)", coord.calls.Load())
+			t.Errorf("RunSetup calls = %d, want 1 (should not retry after Canceled)", coord.calls.Load())
 		}
 	})
 }
@@ -567,12 +552,12 @@ func TestWorkspaceManager_ParallelProfilesUnderSharedLock(t *testing.T) {
 	ctx := t.Context()
 	sub := substratetest.NewServer(t)
 
-	// Barrier inside AwaitSetup: both distinct profiles must enter AwaitSetup
+	// Barrier inside RunSetup: both distinct profiles must enter RunSetup
 	// concurrently. If EnsureSnapshotTag held an exclusive Workspace lock rather
 	// than RLock, the second profile would never reach the barrier.
 	var arrived atomic.Int32
 	bothInSetup := make(chan struct{})
-	coord := &fakeSetupCoordinator{
+	coord := &fakeSetupRunner{
 		fn: func(ctx context.Context, _, _ string) error {
 			if arrived.Add(1) == 2 {
 				close(bothInSetup)
@@ -587,11 +572,11 @@ func TestWorkspaceManager_ParallelProfilesUnderSharedLock(t *testing.T) {
 	}
 
 	mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-		SetupCoordinator: coord,
+		SetupRunner: coord,
 	})
 	ws := &v1alpha1.Workspace{
 		Metadata: &v1alpha1.ObjectMeta{Name: "parallel-ws", Atespace: "default", Uid: "uid-parallel"},
-		Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
+		Spec:     &v1alpha1.WorkspaceSpec{Profile: testProfile(), Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
 		Status:   &v1alpha1.WorkspaceStatus{Phase: v1alpha1.WorkspacePhaseReady},
 	}
 
@@ -614,61 +599,5 @@ func TestWorkspaceManager_ParallelProfilesUnderSharedLock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parallel EnsureSnapshotTag failed: %v", err)
 		}
-	}
-}
-
-// This fixture was captured by executing ResolveProfileTemplate and
-// WorkspaceTagName at a5e2944378e6fe32217605c97359b08c4c04c9b1 with the
-// same image, CHOWN,FOWNER policy, empty runner image and workspace UID below.
-func TestWorkspaceCapabilityUpgradeRebuildsWithoutChangingOldTag(t *testing.T) {
-	const oldTemplate = "ax-6c4b3338c762f056"
-	const oldTagName = "ws-bbae13d29d54a567-8ac9a42b754f5ef8-r1"
-	ctx := t.Context()
-	sub := substratetest.NewServer(t)
-	oldTag := &ateapipb.Tag{
-		Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: oldTagName},
-		Status: &ateapipb.TagStatus{
-			Snapshot: &ateapipb.Snapshot{
-				DurableSnapshot: &ateapipb.SnapshotStorage{
-					State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED,
-				},
-			},
-		},
-	}
-	sub.SetTag(oldTag)
-	coord := &fakeSetupCoordinator{}
-	mgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-		SetupCoordinator: coord,
-	})
-	ws := &v1alpha1.Workspace{
-		Metadata: &v1alpha1.ObjectMeta{Name: "sdk-upgrade", Atespace: "default", Uid: "uid-sdk-upgrade"},
-		Spec: &v1alpha1.WorkspaceSpec{
-			Profile: &v1alpha1.Profile{Image: guestCapabilityImage},
-			Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"id"}},
-		},
-	}
-	_, templateName, template, err := controller.ResolveProfileTemplate("default", ws.Spec.Profile, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if templateName == oldTemplate || template.GetContainers()[0].GetSecurityContext() != nil {
-		t.Fatalf("upgrade reused capability-bearing template: %s %v", templateName, template)
-	}
-	tagName, err := mgr.EnsureSnapshotTag(ctx, ws, ws.Spec.Profile, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tagName == oldTagName || coord.calls.Load() != 1 {
-		t.Fatalf("upgrade did not cold-build baseline snapshot: tag=%s setupCalls=%d", tagName, coord.calls.Load())
-	}
-	if _, ok := sub.Tag("default", tagName); !ok {
-		t.Fatal("new baseline snapshot tag missing")
-	}
-	if got, ok := sub.Tag("default", oldTagName); !ok || !proto.Equal(got, oldTag) || sub.DeleteTagCalls() != 0 {
-		t.Fatalf("upgrade changed or deleted old tag: tag=%v deletes=%d", got, sub.DeleteTagCalls())
-	}
-	warmTag, err := mgr.EnsureSnapshotTag(ctx, ws, ws.Spec.Profile, nil)
-	if err != nil || warmTag != tagName || coord.calls.Load() != 1 {
-		t.Fatalf("baseline warm cache failed: tag=%s setupCalls=%d err=%v", warmTag, coord.calls.Load(), err)
 	}
 }

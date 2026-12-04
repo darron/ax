@@ -29,27 +29,23 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
-	"github.com/google/ax/internal/resources"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
 
 // ClientOptions configures connection to the Substrate Control API server.
 type ClientOptions struct {
-	Target         string
-	Authority      string
-	TokenFile      string
-	CAFile         string
-	InsecureTLS    bool
-	Plaintext      bool
-	WorkerSelector map[string]string
+	Target      string
+	Authority   string
+	TokenFile   string
+	CAFile      string
+	InsecureTLS bool
+	Plaintext   bool
 }
 
 type tokenAuth struct {
@@ -75,9 +71,8 @@ func (t tokenAuth) RequireTransportSecurity() bool {
 
 // Client wraps the Substrate Control API client.
 type Client struct {
-	conn           *grpc.ClientConn
-	control        ateapipb.ControlClient
-	workerSelector map[string]string
+	conn    *grpc.ClientConn
+	control ateapipb.ControlClient
 }
 
 // NewClientWithOptions connects to Substrate with full TLS and auth configuration.
@@ -107,12 +102,6 @@ func NewClientWithOptions(opts ClientOptions, extraDialOpts ...grpc.DialOption) 
 	}
 
 	dialOpts := append([]grpc.DialOption{}, extraDialOpts...)
-	// AX templates use a per-template snapshot storage location. Substrate RC1
-	// requires explicit request opt-in in addition to its server preview gate.
-	dialOpts = append(dialOpts,
-		grpc.WithChainUnaryInterceptor(previewUnaryClientInterceptor),
-		grpc.WithChainStreamInterceptor(previewStreamClientInterceptor),
-	)
 
 	if opts.Plaintext {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -159,40 +148,9 @@ func NewClientWithOptions(opts ClientOptions, extraDialOpts ...grpc.DialOption) 
 		return nil, fmt.Errorf("failed to connect to Substrate control service at %s: %w", opts.Target, err)
 	}
 	return &Client{
-		conn:           conn,
-		control:        ateapipb.NewControlClient(conn),
-		workerSelector: maps.Clone(opts.WorkerSelector),
+		conn:    conn,
+		control: ateapipb.NewControlClient(conn),
 	}, nil
-}
-
-// Preview metadata is added on the control connection only. Append preserves
-// authentication, tracing and caller metadata; it does not enable server gates.
-func previewUnaryClientInterceptor(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	return invoker(metadata.AppendToOutgoingContext(ctx, "ate-preview-allowed", "true"), method, req, reply, cc, opts...)
-}
-
-func previewStreamClientInterceptor(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	return streamer(metadata.AppendToOutgoingContext(ctx, "ate-preview-allowed", "true"), desc, cc, method, opts...)
-}
-
-// NewClient establishes a connection to the Substrate Control API server.
-func NewClient(target string, opts ...grpc.DialOption) (*Client, error) {
-	if len(opts) > 0 {
-		if target == "" {
-			target = "api.ate-system.svc.cluster.local:443"
-		}
-		conn, err := grpc.NewClient(target, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to connect to Substrate control service at %s: %w", target, err)
-		}
-		return &Client{
-			conn:    conn,
-			control: ateapipb.NewControlClient(conn),
-		}, nil
-	}
-
-	// Auto-configure options when no explicit dial options given
-	return NewClientWithOptions(ClientOptions{Target: target})
 }
 
 // Close closes the gRPC connection.
@@ -205,21 +163,6 @@ func (c *Client) Close() error {
 
 // EnsureAtespace creates the atespace if it does not already exist.
 func (c *Client) EnsureAtespace(ctx context.Context, atespace string) error {
-	// An editor of an existing atespace may use it but cannot create atespaces.
-	// Check first so this path does not require global create permission.
-	err := retryOnCodes(ctx, func() error {
-		_, err := c.control.GetAtespace(ctx, &ateapipb.GetAtespaceRequest{
-			Atespace: &ateapipb.ObjectRef{Name: atespace},
-		})
-		return err
-	}, codes.Unavailable)
-	if err == nil {
-		return nil
-	}
-	if status.Code(err) != codes.NotFound {
-		return fmt.Errorf("checking atespace %q: %w", atespace, err)
-	}
-
 	req := &ateapipb.CreateAtespaceRequest{
 		Atespace: &ateapipb.Atespace{
 			Metadata: &ateapipb.ResourceMetadata{
@@ -227,19 +170,9 @@ func (c *Client) EnsureAtespace(ctx context.Context, atespace string) error {
 			},
 		},
 	}
-	_, err = callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
+	_, err := callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
 		return c.control.CreateAtespace(ctx, req)
 	})
-	if err != nil && status.Code(err) == codes.PermissionDenied {
-		// Another owner may have created the atespace after the initial Get.
-		if _, getErr := callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
-			return c.control.GetAtespace(ctx, &ateapipb.GetAtespaceRequest{
-				Atespace: &ateapipb.ObjectRef{Name: atespace},
-			})
-		}); getErr == nil {
-			return nil
-		}
-	}
 	if err != nil && status.Code(err) != codes.AlreadyExists {
 		return fmt.Errorf("creating atespace %q: %w", atespace, err)
 	}
@@ -260,10 +193,8 @@ func (c *Client) GetActorTemplate(ctx context.Context, atespace, templateName st
 }
 
 const (
-	DefaultGuestCommand = "/usr/local/bin/ax-task-runner"
-
 	// RunnerVolumeName names the read-only image volume that carries the
-	// runner when a template mounts one; see MountRunnerVolume.
+	// runner; see BuildActorTemplate.
 	RunnerVolumeName = "ax-runner"
 
 	// defaultRetryAttempts is the maximum number of calls retryOnCodes makes. With
@@ -359,49 +290,18 @@ const (
 	DefaultMemoryBytes int64 = 512 << 20
 )
 
-// ResourceLimits translates a Task's resource limits into the Substrate
-// ActorTemplate resources block. Substrate sizes a sandbox by limits alone. It
-// returns nil when no limit is set so the template uses the default sandbox
-// limits.
-func ResourceLimits(reqs *v1alpha1.ResourcesSpec) *ateapipb.ResourceRequirements {
-	limits := reqs.GetLimits()
-	cpuStr := limits.GetCpu()
-	memStr := limits.GetMemory()
-	if cpuStr == "" && memStr == "" {
-		return nil
-	}
-	out := &ateapipb.Resources{
-		CpuMillicores: DefaultCPUMillicores,
-		MemoryBytes:   DefaultMemoryBytes,
-	}
-	if cpuStr != "" {
-		if cpu, err := resources.ParseCPUMillicores(cpuStr); err == nil {
-			out.CpuMillicores = cpu
-		}
-	}
-	if memStr != "" {
-		if mem, err := resources.ParseMemoryBytes(memStr); err == nil {
-			out.MemoryBytes = mem
-		}
-	}
-	return &ateapipb.ResourceRequirements{Limits: out}
-}
-
 // BuildActorTemplate constructs a Substrate ActorTemplate based on the standard ate-env specification.
+// Its container runs ax-runner from runnerVolumeImage, a digest-pinned runner volume image
+// (Dockerfile.runner-volume) mounted read-only at v1alpha1.RunnerMountPath, so image needs no
+// AX binaries.
 // A nil resources applies DefaultCPUMillicores and DefaultMemoryBytes.
 // snapshotsBucket sets the template-level snapshot storage location; note that Substrate rejects
 // a non-empty storage_location with InvalidArgument (Forbidden) unless the Substrate cluster has
 // the PerTemplateSnapshotLocation preview feature gate enabled. Leaving snapshotsBucket empty uses
 // Substrate's cluster-wide snapshot storage location.
-func BuildActorTemplate(atespace, name, image string, envMap map[string]string, command []string, snapshotsBucket string, resources *ateapipb.ResourceRequirements) *ateapipb.ActorTemplate {
+func BuildActorTemplate(atespace, name, image, runnerVolumeImage string, envMap map[string]string, snapshotsBucket string, resources *ateapipb.ResourceRequirements) *ateapipb.ActorTemplate {
 	if atespace == "" {
 		atespace = v1alpha1.DefaultAtespace
-	}
-	if image == "" {
-		image = v1alpha1.DefaultTaskImage
-	}
-	if len(command) == 0 {
-		command = []string{DefaultGuestCommand}
 	}
 	var envList []*ateapipb.EnvVar
 	for k, v := range envMap {
@@ -438,12 +338,17 @@ func BuildActorTemplate(atespace, name, image string, envMap map[string]string, 
 		Containers: []*ateapipb.Container{{
 			Name:    "guest",
 			Image:   image,
-			Command: command,
+			Command: []string{path.Join(v1alpha1.RunnerMountPath, "ax-runner")},
 			Env:     envList,
 			WakeupProbe: &ateapipb.WakeupProbe{
 				HttpGet: &ateapipb.HttpGetAction{
 					Path: "/readyz",
 					Port: 80,
+				},
+			},
+			SecurityContext: &ateapipb.SecurityContext{
+				Capabilities: &ateapipb.Capabilities{
+					Add: []string{"SETUID", "SETGID", "CHOWN"},
 				},
 			},
 			VolumeMounts: []*ateapipb.VolumeMount{{
@@ -452,6 +357,9 @@ func BuildActorTemplate(atespace, name, image string, envMap map[string]string, 
 			}, {
 				Name:      "egress-trust-bundle",
 				MountPath: path.Clean(trustBundleDir),
+			}, {
+				Name:      RunnerVolumeName,
+				MountPath: v1alpha1.RunnerMountPath,
 			}},
 		}},
 		Volumes: []*ateapipb.Volume{{
@@ -469,6 +377,9 @@ func BuildActorTemplate(atespace, name, image string, envMap map[string]string, 
 					},
 				}},
 			},
+		}, {
+			Name:  RunnerVolumeName,
+			Image: &ateapipb.ImageVolumeSource{Reference: runnerVolumeImage},
 		}},
 		SnapshotConfig: snapCfg,
 		Resources: &ateapipb.ResourceRequirements{
@@ -477,54 +388,6 @@ func BuildActorTemplate(atespace, name, image string, envMap map[string]string, 
 				MemoryBytes:   memoryBytes,
 			},
 		},
-	}
-}
-
-// AddGuestCapabilities adds capabilities to the guest container in an AX-created
-// ActorTemplate. It leaves the template unchanged when add is empty.
-func AddGuestCapabilities(tmpl *ateapipb.ActorTemplate, add []string) {
-	if tmpl == nil || len(tmpl.Containers) == 0 || len(add) == 0 {
-		return
-	}
-	guest := tmpl.Containers[0]
-	if guest.SecurityContext == nil {
-		guest.SecurityContext = &ateapipb.SecurityContext{}
-	}
-	if guest.SecurityContext.Capabilities == nil {
-		guest.SecurityContext.Capabilities = &ateapipb.Capabilities{}
-	}
-	guest.SecurityContext.Capabilities.Add = append(slices.Clone(guest.SecurityContext.Capabilities.Add), add...)
-}
-
-// MountRunnerVolume makes tmpl's container run ax-task-runner from image, a
-// digest-pinned runner volume image (Dockerfile.runner-volume), instead of the
-// runner baked into the container image. Substrate mounts image read-only at
-// v1alpha1.RunnerMountPath, so the container image needs no AX binaries. An
-// empty image leaves tmpl unchanged.
-//
-// Callers should keep three operational constraints in mind:
-//   - Setting image overrides the container command of every AX-managed
-//     template to /opt/ax/ax-task-runner, so images that rely on a custom
-//     runner binary (such as Dockerfile.claude-code before migrating to
-//     /usr/local/bin/ax-harness) must migrate before enabling this setting.
-//   - User-managed ate_template references are not mutated by AX and do
-//     not receive the runner volume mount.
-//   - Pure agent images still require /bin/sh and git when workspace setup
-//     (spec.setup) runs inside the container.
-func MountRunnerVolume(tmpl *ateapipb.ActorTemplate, image string) {
-	if image == "" {
-		return
-	}
-	tmpl.Volumes = append(tmpl.Volumes, &ateapipb.Volume{
-		Name:  RunnerVolumeName,
-		Image: &ateapipb.ImageVolumeSource{Reference: image},
-	})
-	for _, c := range tmpl.GetContainers() {
-		c.Command = []string{path.Join(v1alpha1.RunnerMountPath, "ax-task-runner")}
-		c.VolumeMounts = append(c.VolumeMounts, &ateapipb.VolumeMount{
-			Name:      RunnerVolumeName,
-			MountPath: v1alpha1.RunnerMountPath,
-		})
 	}
 }
 
@@ -557,27 +420,17 @@ func (c *Client) EnsureActorTemplate(ctx context.Context, tmpl *ateapipb.ActorTe
 }
 
 // EnsureActorTemplateWithImage creates an ActorTemplate using the specified container image,
-// runner volume image (empty to run the runner baked into image; see
-// MountRunnerVolume), resource limits (nil for default limits), and optional
+// runner volume image, resource limits (nil for default limits), and optional
 // environment variables.
 //
-// TODO: Remove once TaskReconciler migrates from per-task templates to shared
+// TODO: Remove once TaskManager migrates from per-task templates to shared
 // Profile ActorTemplates via EnsureActorTemplate.
 func (c *Client) EnsureActorTemplateWithImage(ctx context.Context, baseAtespace, baseTemplate, targetAtespace, targetTemplate, image, runnerVolumeImage string, resources *ateapipb.ResourceRequirements, extraEnv ...map[string]string) (*ateapipb.ActorTemplate, error) {
-	return c.EnsureActorTemplateWithImageAndCapabilities(ctx, baseAtespace, baseTemplate, targetAtespace, targetTemplate, image, runnerVolumeImage, resources, nil, extraEnv...)
-}
-
-// EnsureActorTemplateWithImageAndCapabilities creates an ActorTemplate like
-// EnsureActorTemplateWithImage, optionally adding Linux capabilities to its
-// guest container. The capabilities do not affect the worker or host Pod.
-func (c *Client) EnsureActorTemplateWithImageAndCapabilities(ctx context.Context, baseAtespace, baseTemplate, targetAtespace, targetTemplate, image, runnerVolumeImage string, resources *ateapipb.ResourceRequirements, capabilitiesAdd []string, extraEnv ...map[string]string) (*ateapipb.ActorTemplate, error) {
 	envMap := make(map[string]string)
 	for _, envs := range extraEnv {
 		maps.Copy(envMap, envs)
 	}
-	tmpl := BuildActorTemplate(targetAtespace, targetTemplate, image, envMap, nil, "", resources)
-	AddGuestCapabilities(tmpl, capabilitiesAdd)
-	MountRunnerVolume(tmpl, runnerVolumeImage)
+	tmpl := BuildActorTemplate(targetAtespace, targetTemplate, image, runnerVolumeImage, envMap, "", resources)
 	return c.EnsureActorTemplate(ctx, tmpl)
 }
 
@@ -590,9 +443,8 @@ func (c *Client) EnsureActor(ctx context.Context, atespace, actorName, templateA
 // seeded from sourceTagName (a Workspace snapshot Tag) when non-empty.
 func (c *Client) EnsureActorFromTag(ctx context.Context, atespace, actorName, templateAtespace, templateName, sourceTagName string) (*ateapipb.Actor, error) {
 	actorSpec := &ateapipb.Actor{
-		Metadata:       &ateapipb.ResourceMetadata{Atespace: atespace, Name: actorName},
-		ActorTemplate:  &ateapipb.ObjectRef{Atespace: templateAtespace, Name: templateName},
-		WorkerSelector: workerSelector(c.workerSelector),
+		Metadata:      &ateapipb.ResourceMetadata{Atespace: atespace, Name: actorName},
+		ActorTemplate: &ateapipb.ObjectRef{Atespace: templateAtespace, Name: templateName},
 	}
 	if sourceTagName != "" {
 		actorSpec.SourceTag = &ateapipb.ObjectRef{Atespace: atespace, Name: sourceTagName}
@@ -612,8 +464,7 @@ func (c *Client) EnsureActorFromTag(ctx context.Context, atespace, actorName, te
 }
 
 // resolveExistingActor handles AlreadyExists when EnsureActor/EnsureActorFromTag
-// is called on subsequent Suspend/Resume cycles or retries for an actor that was
-// already provisioned on Substrate.
+// is called for an actor that an earlier attempt left on Substrate.
 func (c *Client) resolveExistingActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, error) {
 	existing, err := c.GetActor(ctx, atespace, actorName)
 	if status.Code(err) == codes.NotFound {
@@ -629,10 +480,6 @@ func (c *Client) resolveExistingActor(ctx context.Context, req *ateapipb.CreateA
 	if err != nil || existing == nil {
 		return existing, err
 	}
-	configuredSelector := workerSelector(c.workerSelector)
-	if configuredSelector != nil && !proto.Equal(existing.GetWorkerSelector(), configuredSelector) {
-		return nil, fmt.Errorf("existing actor %s/%s has worker selector %v, want %v", atespace, actorName, existing.GetWorkerSelector(), configuredSelector)
-	}
 	switch existing.GetStatus().GetState() {
 	case ateapipb.ActorState_ACTOR_STATE_CRASHED:
 		return c.recoverCrashedActor(ctx, req, atespace, actorName)
@@ -643,27 +490,16 @@ func (c *Client) resolveExistingActor(ctx context.Context, req *ateapipb.CreateA
 	}
 }
 
-func workerSelector(labels map[string]string) *ateapipb.Selector {
-	if len(labels) == 0 {
-		return nil
-	}
-	return &ateapipb.Selector{MatchLabels: maps.Clone(labels)}
-}
-
 // recoverCrashedActor rolls a crashed actor back to its last snapshot via
 // RevertActor so the workspace volume survives the crash. If RevertActor fails
 // (for example when the actor crashed before taking any snapshot), it deletes
 // and recreates the actor from scratch.
 func (c *Client) recoverCrashedActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, error) {
 	// Revert to the last snapshot so the workspace survives the crash.
-	reverted, revertErr := callWithRetry(ctx, func() (*ateapipb.RevertActorResponse, error) {
-		return c.control.RevertActor(ctx, &ateapipb.RevertActorRequest{
-			Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
-		})
-	}, codes.Aborted)
+	reverted, revertErr := c.RevertActor(ctx, atespace, actorName)
 	if revertErr == nil {
 		slog.Warn("existing actor is crashed, reverted to its last snapshot", "actor", actorName)
-		return reverted.GetActor(), nil
+		return reverted, nil
 	}
 
 	slog.Warn("existing actor is crashed and could not be reverted, deleting and recreating", "actor", actorName, "error", revertErr)
@@ -677,6 +513,19 @@ func (c *Client) recoverCrashedActor(ctx context.Context, req *ateapipb.CreateAc
 		return nil, fmt.Errorf("recreating actor %s/%s after crash: %w", atespace, actorName, err)
 	}
 	return actor, nil
+}
+
+// RevertActor rolls the actor back to its last snapshot.
+func (c *Client) RevertActor(ctx context.Context, atespace, actorName string) (*ateapipb.Actor, error) {
+	reverted, err := callWithRetry(ctx, func() (*ateapipb.RevertActorResponse, error) {
+		return c.control.RevertActor(ctx, &ateapipb.RevertActorRequest{
+			Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+		})
+	}, codes.Aborted)
+	if err != nil {
+		return nil, fmt.Errorf("reverting actor %s/%s: %w", atespace, actorName, err)
+	}
+	return reverted.GetActor(), nil
 }
 
 // recreateDeletingActor waits briefly for a previous actor of the same name to

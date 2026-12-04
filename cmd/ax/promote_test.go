@@ -81,7 +81,7 @@ func TestRunPromote(t *testing.T) {
 	t.Setenv("AX_HOME", t.TempDir())
 	start := func(kubeContext, namespace string) cluster {
 		c := cluster{sub: substratetest.NewServer(t), store: memory.NewStore()}
-		c.srv = server.NewServer(c.store, newTestReconciler(c.sub))
+		c.srv = server.NewServer(c.store, newTestTaskManager(c.sub))
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -138,11 +138,17 @@ func TestRunPromote(t *testing.T) {
 				Header:        "Authorization",
 				CredentialUri: "ate-secret://k8s.io/default/ax-system/demo-token/token",
 			}}},
+		}}, {Http: &ateapipb.HttpRule{
+			Hostnames: []string{"llm.example.com"},
+			Effects: &ateapipb.HttpRuleEffects{ReplaceHeaders: []*ateapipb.CredentialHeader{
+				{Header: "X-Api-Key", CredentialUri: "ate-secret://k8s.io/default/ax-system/demo-token/key"},
+				{Header: "Authorization", ActorJwt: &ateapipb.ActorJwtSource{Audiences: []string{"llm"}, ExpirationSeconds: 300}},
+			}},
 		}}}},
 	}
 	ws := &v1alpha1.Workspace{
 		Metadata: &v1alpha1.ObjectMeta{Name: "demo-ws", Atespace: "dev", Uid: "source-uid", CreateTime: created},
-		Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"make deps"}}},
+		Spec:     &v1alpha1.WorkspaceSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"make deps"}}},
 	}
 	task := &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: "demo", Atespace: "dev", Uid: "source-uid", CreateTime: created, Labels: map[string]string{"team": "a"}, Owner: "alice"},
@@ -163,14 +169,19 @@ func TestRunPromote(t *testing.T) {
 	if err := source.store.SaveTask(t.Context(), task); err != nil {
 		t.Fatal(err)
 	}
+	// The task is saved without CreateTask, which would have made its actor.
+	source.sub.SetActor(&ateapipb.Actor{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "dev", Name: "demo"},
+		Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+	})
 	if _, err := source.srv.ResumeTask(t.Context(), &v1alpha1.ResumeTaskRequest{Atespace: "dev", Name: "demo"}); err != nil {
 		t.Fatal(err)
 	}
 
 	// 1. A target that has none of the three gets them, in the task's atespace,
-	// and runs the task. The source is only read. A note names the credential
-	// the new gateway injects, which is not copied.
-	const note = "Note: the target must provide the credentials that gateway demo-gw injects: ate-secret://k8s.io/default/ax-system/demo-token/token\n"
+	// and runs the task. The source is only read. A note names the credentials
+	// the new gateway injects, which are not copied; its actor JWT is not one.
+	const note = "Note: the target must provide the credentials that gateway demo-gw injects: ate-secret://k8s.io/default/ax-system/demo-token/token, ate-secret://k8s.io/default/ax-system/demo-token/key\n"
 	out, err := promote("--to", "remote")
 	if err != nil {
 		t.Fatalf("runPromote failed: %v", err)
@@ -179,10 +190,10 @@ func TestRunPromote(t *testing.T) {
 	if out != wantOutput {
 		t.Fatalf("expected output %q, got %q", wantOutput, out)
 	}
-	if got := taskState(remote, "dev"); got != v1alpha1.TaskState_TASK_STATE_WORKING {
+	if got := taskState(remote, "dev"); got != v1alpha1.TaskState_TASK_STATE_RUNNING {
 		t.Errorf("expected the task working on the target, got %v", got)
 	}
-	if got := taskState(source, "dev"); got != v1alpha1.TaskState_TASK_STATE_WORKING {
+	if got := taskState(source, "dev"); got != v1alpha1.TaskState_TASK_STATE_RUNNING {
 		t.Errorf("expected the task still working on the source, got %v", got)
 	}
 	// The target has the three specs unchanged.
@@ -266,7 +277,7 @@ func TestRunPromote(t *testing.T) {
 	if _, err := promote("--to", "other", "--to-namespace", "ax", "--to-atespace", "team"); err != nil {
 		t.Fatalf("runPromote failed: %v", err)
 	}
-	if got := taskState(other, "team"); got != v1alpha1.TaskState_TASK_STATE_WORKING {
+	if got := taskState(other, "team"); got != v1alpha1.TaskState_TASK_STATE_RUNNING {
 		t.Errorf("expected the task working in the target atespace, got %v", got)
 	}
 
@@ -283,19 +294,62 @@ func TestRunPromote(t *testing.T) {
 	if _, err := promote("--to", "full", "--suspend-source"); err == nil {
 		t.Fatal("expected runPromote to fail when the target cannot create the task")
 	}
-	if got := taskState(source, "dev"); got != v1alpha1.TaskState_TASK_STATE_WORKING {
+	if got := taskState(source, "dev"); got != v1alpha1.TaskState_TASK_STATE_RUNNING {
 		t.Errorf("expected the task still working on the source, got %v", got)
 	}
 	full.sub.SetErrors(substratetest.Errors{ResumeActor: status.Error(codes.ResourceExhausted, "no worker has room for the actor")})
-	out, err = promote("--to", "full", "--suspend-source", "--replace")
+	out, err = promote("--to", "full", "--suspend-source")
 	if err == nil {
 		t.Fatal("expected runPromote to fail when the target cannot resume the task")
 	}
-	wantOutput = "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\ntask.ax.io/demo replaced\ntask.ax.io/demo suspended on the source\n"
+	wantOutput = "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\ntask.ax.io/demo created\ntask.ax.io/demo suspended on the source\n"
 	if out != wantOutput {
 		t.Fatalf("expected output %q, got %q", wantOutput, out)
 	}
 	if got := taskState(source, "dev"); got != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
 		t.Errorf("expected the task suspended on the source, got %v", got)
+	}
+
+	full.sub.SetErrors(substratetest.Errors{})
+
+	// 7. A target that has to create the workspace sets it up through the
+	// gateway that its setup names, so that gateway is promoted before it. It
+	// is not promoted for a workspace that the target already has, and only
+	// once when it is the task's gateway too.
+	if err := source.store.SaveGateway(t.Context(), &v1alpha1.Gateway{Metadata: &v1alpha1.ObjectMeta{Name: "setup-gw", Atespace: "dev"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		setupGateway string
+		args         []string
+		wantOutput   string
+	}{
+		{
+			setupGateway: "setup-gw",
+			args:         []string{"--to-atespace", "one"},
+			wantOutput:   "gateway.ax.io/demo-gw created\n" + note + "gateway.ax.io/setup-gw created\nworkspace.ax.io/demo-ws created\ntask.ax.io/demo created\ntask.ax.io/demo resumed\n",
+		},
+		{
+			setupGateway: "setup-gw",
+			args:         []string{"--to-atespace", "one", "--replace"},
+			wantOutput:   "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\ntask.ax.io/demo replaced\ntask.ax.io/demo resumed\n",
+		},
+		{
+			setupGateway: "demo-gw",
+			args:         []string{"--to-atespace", "two"},
+			wantOutput:   "gateway.ax.io/demo-gw created\n" + note + "workspace.ax.io/demo-ws created\ntask.ax.io/demo created\ntask.ax.io/demo resumed\n",
+		},
+	} {
+		ws.Spec.Setup.Gateway = &v1alpha1.GatewayRef{Name: tt.setupGateway}
+		if err := source.store.SaveWorkspace(t.Context(), ws); err != nil {
+			t.Fatal(err)
+		}
+		out, err = promote(append([]string{"--to", "remote"}, tt.args...)...)
+		if err != nil {
+			t.Fatalf("runPromote failed: %v", err)
+		}
+		if out != tt.wantOutput {
+			t.Fatalf("expected output %q, got %q", tt.wantOutput, out)
+		}
 	}
 }

@@ -38,18 +38,24 @@ const (
 
 // ObjectMeta is metadata for AX resources.
 type ObjectMeta struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	Name       string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Atespace   string                 `protobuf:"bytes,2,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	// +k8s:format=k8s-short-name
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// +k8s:optional
+	// +k8s:format=k8s-short-name
+	Atespace string `protobuf:"bytes,2,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	// Set by the server; ignored on input.
 	CreateTime *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
-	// Server-assigned UUID.
+	// Server-assigned UUID; ignored on input.
 	Uid string `protobuf:"bytes,4,opt,name=uid,proto3" json:"uid,omitempty"`
 	// Arbitrary key-value labels.
 	Labels map[string]string `protobuf:"bytes,5,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Authenticated creator identity.
-	Owner      string                 `protobuf:"bytes,6,opt,name=owner,proto3" json:"owner,omitempty"`
+	Owner string `protobuf:"bytes,6,opt,name=owner,proto3" json:"owner,omitempty"`
+	// Set by the server; ignored on input.
 	UpdateTime *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=update_time,json=updateTime,proto3" json:"update_time,omitempty"`
-	// Set while resource deletion is in progress.
+	// Set while resource deletion is in progress; ignored on input.
 	DeleteTime    *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=delete_time,json=deleteTime,proto3" json:"delete_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -142,8 +148,9 @@ func (x *ObjectMeta) GetDeleteTime() *timestamppb.Timestamp {
 }
 
 type ResourcesSpec struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Limits        *ResourceList          `protobuf:"bytes,1,opt,name=limits,proto3" json:"limits,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:optional
+	Limits        *ResourceList `protobuf:"bytes,1,opt,name=limits,proto3" json:"limits,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -186,9 +193,13 @@ func (x *ResourcesSpec) GetLimits() *ResourceList {
 }
 
 type ResourceList struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Cpu           string                 `protobuf:"bytes,1,opt,name=cpu,proto3" json:"cpu,omitempty"`
-	Memory        string                 `protobuf:"bytes,2,opt,name=memory,proto3" json:"memory,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:optional
+	// +k8s:customValidation # a quantity above 0 and below 1000 cores
+	Cpu string `protobuf:"bytes,1,opt,name=cpu,proto3" json:"cpu,omitempty"`
+	// +k8s:optional
+	// +k8s:customValidation # a quantity above 0
+	Memory        string `protobuf:"bytes,2,opt,name=memory,proto3" json:"memory,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -318,20 +329,31 @@ func (x *Condition) GetMessage() string {
 // synthesized from a Profile default to ROOTFS snapshot fidelity
 // (SNAPSHOT_FIDELITY_ROOTFS) so root filesystem changes made during workspace
 // setup persist across snapshots.
+//
+// +k8s:customValidation # resources need an image
 type Profile struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Container image (Substrate requires @sha256 digest pinning on templates).
+	//
+	// +k8s:optional
+	// +k8s:zeroOrOneOfMember
 	Image string `protobuf:"bytes,1,opt,name=image,proto3" json:"image,omitempty"`
 	// Sandbox compute resource limits (CPU and memory).
+	//
+	// +k8s:optional
 	Resources *ResourcesSpec `protobuf:"bytes,2,opt,name=resources,proto3" json:"resources,omitempty"`
 	// Optional reference to an existing Substrate ActorTemplate to use directly
 	// instead of generating an AX-managed template. Mutually exclusive with
 	// image and resources. Because AX does not synthesize or mutate a
 	// user-supplied template, it must already satisfy the AX sandbox contract
-	// (/usr/local/bin/ax-task-runner entrypoint, HTTP /readyz wakeup probe on
+	// (/usr/local/bin/ax-runner entrypoint, HTTP /readyz wakeup probe on
 	// port 80, durable /workspace volume, and the egress-trust-bundle SystemInfo
 	// mount at /run/ate/egress-trust-bundle/trust-bundle.pem when outbound HTTPS
 	// traverses a Gateway).
+	//
+	// +k8s:optional
+	// +k8s:zeroOrOneOfMember
+	// +k8s:dependentForbidden(resources)
 	AteTemplate   *ObjectRef `protobuf:"bytes,3,opt,name=ate_template,json=ateTemplate,proto3" json:"ate_template,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -392,9 +414,15 @@ func (x *Profile) GetAteTemplate() *ObjectRef {
 type ObjectRef struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Name of the referenced resource.
+	//
+	// +k8s:required
+	// +k8s:format=k8s-short-name
 	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// Atespace of the referenced resource. Defaults to the referrer's own
 	// atespace (metadata.atespace) when empty.
+	//
+	// +k8s:optional
+	// +k8s:format=k8s-short-name
 	Atespace      string `protobuf:"bytes,2,opt,name=atespace,proto3" json:"atespace,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

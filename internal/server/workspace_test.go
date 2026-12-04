@@ -17,7 +17,6 @@ package server_test
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,26 +34,18 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-type testSetupCoordinator struct {
+type testSetupRunner struct {
 	calls atomic.Int32
 	err   error
 	fn    func(ctx context.Context, atespace, setupActor string) error
 }
 
-func (c *testSetupCoordinator) RegisterSetup(context.Context, string, string, string, *v1alpha1.Workspace) error {
-	return nil
-}
-
-func (c *testSetupCoordinator) AwaitSetup(ctx context.Context, atespace, setupActor string) error {
+func (c *testSetupRunner) RunSetup(ctx context.Context, atespace, setupActor string, _ *v1alpha1.Workspace) error {
 	c.calls.Add(1)
 	if c.fn != nil {
 		return c.fn(ctx, atespace, setupActor)
 	}
 	return c.err
-}
-
-func (c *testSetupCoordinator) DeleteSetup(context.Context, string, string) error {
-	return nil
 }
 
 type ctxCheckingWorkspaceStore struct {
@@ -68,28 +59,31 @@ func (s *ctxCheckingWorkspaceStore) UpdateWorkspaceStatus(ctx context.Context, a
 	return s.Store.UpdateWorkspaceStatus(ctx, atespace, name, st)
 }
 
+// prewarmProfile names the image a pre-warmed Workspace runs its setup in.
+var prewarmProfile = &v1alpha1.Profile{Image: "ghcr.io/org/agent@sha256:abc"}
+
 func newWorkspaceTestServer(t *testing.T) *server.Server {
 	t.Helper()
 	sub := substratetest.NewServer(t)
-	return server.NewServer(memory.NewStore(), newTestReconciler(sub))
+	return server.NewServer(memory.NewStore(), newTestTaskManager(sub))
 }
 
-func newPrewarmWorkspaceTestServer(t *testing.T, coord controller.SetupCoordinator) (*server.Server, *substratetest.Server) {
+func newPrewarmWorkspaceTestServer(t *testing.T, coord controller.SetupRunner) (*server.Server, *substratetest.Server) {
 	srv, sub, _ := newPrewarmWorkspaceTestServerWithManager(t, coord)
 	return srv, sub
 }
 
-func newPrewarmWorkspaceTestServerWithManager(t *testing.T, coord controller.SetupCoordinator) (*server.Server, *substratetest.Server, *controller.WorkspaceManager) {
+func newPrewarmWorkspaceTestServerWithManager(t *testing.T, coord controller.SetupRunner) (*server.Server, *substratetest.Server, *controller.WorkspaceManager) {
 	t.Helper()
 	sub := substratetest.NewServer(t)
 	st := &ctxCheckingWorkspaceStore{Store: memory.NewStore()}
 	locker := lock.NewMemoryLocker()
 	wsMgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
-		Locker:           locker,
-		Store:            st,
-		SetupCoordinator: coord,
+		Locker:      locker,
+		Store:       st,
+		SetupRunner: coord,
 	})
-	srv := server.NewServer(st, newTestReconciler(sub), server.Options{
+	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{
 		Locker:           locker,
 		WorkspaceManager: wsMgr,
 	})
@@ -101,6 +95,7 @@ func TestCreateWorkspace_Immutability(t *testing.T) {
 	ctx := t.Context()
 
 	wsSpec := &v1alpha1.WorkspaceSpec{
+		Profile: prewarmProfile,
 		Setup: &v1alpha1.WorkspaceSetup{
 			Commands: []string{"echo setup"},
 		},
@@ -132,7 +127,8 @@ func TestCreateWorkspace_Immutability(t *testing.T) {
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "imm-ws"},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"echo mutated"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"echo mutated"}},
 			},
 		},
 	})
@@ -141,96 +137,8 @@ func TestCreateWorkspace_Immutability(t *testing.T) {
 	}
 }
 
-func TestCreateWorkspace_RejectsUnimplementedFields(t *testing.T) {
-	srv := newWorkspaceTestServer(t)
-
-	tests := []struct {
-		name      string
-		spec      *v1alpha1.WorkspaceSpec
-		wantField string
-	}{
-		{
-			name: "profile",
-			spec: &v1alpha1.WorkspaceSpec{
-				Profile: &v1alpha1.Profile{
-					Resources: &v1alpha1.ResourcesSpec{
-						Limits: &v1alpha1.ResourceList{Cpu: "1", Memory: "512Mi"},
-					},
-				},
-			},
-			wantField: "spec.profile is not supported yet",
-		},
-		{
-			name: "setup_gateway",
-			spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{
-					Gateway: &v1alpha1.GatewayRef{Name: "build-gw"},
-				},
-			},
-			wantField: "spec.setup.gateway is not supported yet",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := srv.CreateWorkspace(t.Context(), &v1alpha1.CreateWorkspaceRequest{
-				Workspace: &v1alpha1.Workspace{
-					Metadata: &v1alpha1.ObjectMeta{Name: "unimpl-ws"},
-					Spec:     tc.spec,
-				},
-			})
-			if status.Code(err) != codes.Unimplemented || !strings.Contains(err.Error(), tc.wantField) {
-				t.Fatalf("CreateWorkspace() = %v, want Unimplemented containing %q", err, tc.wantField)
-			}
-		})
-	}
-}
-
-func TestListWorkspaces_Pagination(t *testing.T) {
-	srv := newWorkspaceTestServer(t)
-	ctx := t.Context()
-
-	for _, name := range []string{"ws-a", "ws-b", "ws-c"} {
-		if _, err := srv.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{
-			Workspace: &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: name}},
-		}); err != nil {
-			t.Fatalf("CreateWorkspace(%s) failed: %v", name, err)
-		}
-	}
-
-	tests := []struct {
-		name   string
-		limit  int64
-		offset int64
-		want   []string
-	}{
-		{name: "first_page", limit: 2, offset: 0, want: []string{"ws-a", "ws-b"}},
-		{name: "middle_page", limit: 1, offset: 1, want: []string{"ws-b"}},
-		{name: "out_of_range", limit: 10, offset: 99, want: nil},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			resp, err := srv.ListWorkspaces(t.Context(), &v1alpha1.ListWorkspacesRequest{
-				Atespace: "default",
-				Limit:    tc.limit,
-				Offset:   tc.offset,
-			})
-			if err != nil {
-				t.Fatalf("ListWorkspaces() failed: %v", err)
-			}
-			var got []string
-			for _, ws := range resp.GetWorkspaces() {
-				got = append(got, ws.GetMetadata().GetName())
-			}
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("ListWorkspaces(limit=%d, offset=%d) = %v, want %v", tc.limit, tc.offset, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestWorkspacePrewarmLifecycle(t *testing.T) {
-	coord := &testSetupCoordinator{}
+	coord := &testSetupRunner{}
 	srv, sub := newPrewarmWorkspaceTestServer(t, coord)
 	ctx := t.Context()
 
@@ -284,7 +192,7 @@ func TestWorkspacePrewarmLifecycle(t *testing.T) {
 		t.Fatalf("Workspace status = %+v, want Ready", created.GetStatus())
 	}
 	if coord.calls.Load() != 1 {
-		t.Fatalf("AwaitSetup calls = %d, want 1", coord.calls.Load())
+		t.Fatalf("RunSetup calls = %d, want 1", coord.calls.Load())
 	}
 
 	tags, err := sub.Client().ListTags(ctx, "default")
@@ -309,10 +217,28 @@ func TestWorkspacePrewarmLifecycle(t *testing.T) {
 	if _, err := srv.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "prewarm-ws"},
-			Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"changed"}, Gateway: &v1alpha1.GatewayRef{Name: "setup-gw"}}},
+			Spec:     &v1alpha1.WorkspaceSpec{Profile: prewarmProfile, Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"changed"}, Gateway: &v1alpha1.GatewayRef{Name: "setup-gw"}}},
 		},
 	}); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "immutable") {
 		t.Fatalf("mutated re-apply after deleting setup-gw = %v, want immutable error", err)
+	}
+
+	// While a task binds the Workspace, DeleteWorkspace is refused and keeps
+	// the tag that the task's actor was created from.
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "bound"},
+		Spec:     &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Name: "prewarm-ws"}},
+	}}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if _, err := srv.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "prewarm-ws"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("DeleteWorkspace with a bound task = %v, want FailedPrecondition", err)
+	}
+	if tags, _ := sub.Client().ListTags(ctx, "default"); len(tags) != 1 {
+		t.Fatalf("tags after the refused DeleteWorkspace: %+v, want the prewarmed tag", tags)
+	}
+	if _, err := srv.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Name: "bound"}); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
 	}
 
 	// DeleteWorkspace sweeps Substrate tags as well as the store record.
@@ -327,8 +253,26 @@ func TestWorkspacePrewarmLifecycle(t *testing.T) {
 	}
 }
 
+func TestCreateWorkspace_SetupRequiresImage(t *testing.T) {
+	coord := &testSetupRunner{}
+	srv, _ := newPrewarmWorkspaceTestServer(t, coord)
+
+	_, err := srv.CreateWorkspace(t.Context(), &v1alpha1.CreateWorkspaceRequest{
+		Workspace: &v1alpha1.Workspace{
+			Metadata: &v1alpha1.ObjectMeta{Name: "no-image-ws"},
+			Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
+		},
+	})
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "workspace.spec.profile: Required value") {
+		t.Fatalf("CreateWorkspace(setup without image) = %v, want InvalidArgument", err)
+	}
+	if coord.calls.Load() != 0 {
+		t.Errorf("setup coordinator calls = %d, want 0", coord.calls.Load())
+	}
+}
+
 func TestWorkspacePrewarm_FailureBlocksCreateTask(t *testing.T) {
-	coord := &testSetupCoordinator{err: errors.New("git clone exit status 128")}
+	coord := &testSetupRunner{err: errors.New("git clone exit status 128")}
 	srv, _ := newPrewarmWorkspaceTestServer(t, coord)
 	ctx := t.Context()
 
@@ -336,7 +280,8 @@ func TestWorkspacePrewarm_FailureBlocksCreateTask(t *testing.T) {
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "broken-ws"},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"false"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"false"}},
 			},
 		},
 	})
@@ -368,7 +313,7 @@ func TestWorkspacePrewarm_FailureBlocksCreateTask(t *testing.T) {
 }
 
 func TestWorkspacePrewarm_TransientRetryHeals(t *testing.T) {
-	coord := &testSetupCoordinator{}
+	coord := &testSetupRunner{}
 	srv, sub := newPrewarmWorkspaceTestServer(t, coord)
 	ctx := t.Context()
 
@@ -379,7 +324,8 @@ func TestWorkspacePrewarm_TransientRetryHeals(t *testing.T) {
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "retry-ws"},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
 			},
 		},
 	}
@@ -412,7 +358,8 @@ func TestWorkspacePrewarm_TransientRetryHeals(t *testing.T) {
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "retry-ws"},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
 			},
 		},
 	})
@@ -421,9 +368,9 @@ func TestWorkspacePrewarm_TransientRetryHeals(t *testing.T) {
 	}
 }
 
-func TestWorkspacePrewarm_CanceledContextStillPersistsStatus(t *testing.T) {
+func TestWorkspacePrewarm_CanceledContextStaysPreparing(t *testing.T) {
 	reqCtx, cancel := context.WithCancel(t.Context())
-	coord := &testSetupCoordinator{
+	coord := &testSetupRunner{
 		fn: func(ctx context.Context, _, _ string) error {
 			cancel()
 			<-ctx.Done()
@@ -436,7 +383,8 @@ func TestWorkspacePrewarm_CanceledContextStillPersistsStatus(t *testing.T) {
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "canceled-ws"},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"sleep 60"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"sleep 60"}},
 			},
 		},
 	})
@@ -451,14 +399,13 @@ func TestWorkspacePrewarm_CanceledContextStillPersistsStatus(t *testing.T) {
 	if stored.GetStatus().GetPhase() != v1alpha1.WorkspacePhasePreparing {
 		t.Fatalf("stored phase = %q, want Preparing", stored.GetStatus().GetPhase())
 	}
-	if len(stored.GetStatus().GetConditions()) != 2 ||
-		stored.GetStatus().GetConditions()[0].GetReason() != v1alpha1.ReasonSubstrateUnavailable {
-		t.Fatalf("stored conditions = %+v, want SubstrateUnavailable conditions persisted", stored.GetStatus().GetConditions())
+	if len(stored.GetStatus().GetConditions()) != 0 {
+		t.Fatalf("stored conditions = %+v, want none", stored.GetStatus().GetConditions())
 	}
 }
 
 func TestWorkspacePrewarm_DeleteAndRecreateUsesFreshUIDTag(t *testing.T) {
-	coord := &testSetupCoordinator{}
+	coord := &testSetupRunner{}
 	srv, sub := newPrewarmWorkspaceTestServer(t, coord)
 	ctx := t.Context()
 
@@ -467,7 +414,8 @@ func TestWorkspacePrewarm_DeleteAndRecreateUsesFreshUIDTag(t *testing.T) {
 			Workspace: &v1alpha1.Workspace{
 				Metadata: &v1alpha1.ObjectMeta{Name: "reused-ws"},
 				Spec: &v1alpha1.WorkspaceSpec{
-					Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
+					Profile: prewarmProfile,
+					Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
 				},
 			},
 		}
@@ -506,7 +454,7 @@ func TestWorkspacePrewarm_DeleteAndRecreateUsesFreshUIDTag(t *testing.T) {
 }
 
 func TestWorkspacePrewarm_IgnoresClientSuppliedUID(t *testing.T) {
-	coord := &testSetupCoordinator{}
+	coord := &testSetupRunner{}
 	srv, sub := newPrewarmWorkspaceTestServer(t, coord)
 	ctx := t.Context()
 
@@ -514,7 +462,8 @@ func TestWorkspacePrewarm_IgnoresClientSuppliedUID(t *testing.T) {
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "ws-a"},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"echo a"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"echo a"}},
 			},
 		},
 	})
@@ -535,7 +484,8 @@ func TestWorkspacePrewarm_IgnoresClientSuppliedUID(t *testing.T) {
 				Uid:  wsA.GetMetadata().GetUid(),
 			},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"echo b"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"echo b"}},
 			},
 		},
 	})
@@ -567,7 +517,7 @@ func TestWorkspacePrewarm_IgnoresClientSuppliedUID(t *testing.T) {
 }
 
 func TestWorkspacePrewarm_SubstrateGRPCCanceledStaysPreparing(t *testing.T) {
-	coord := &testSetupCoordinator{}
+	coord := &testSetupRunner{}
 	srv, sub := newPrewarmWorkspaceTestServer(t, coord)
 	sub.SetErrors(substratetest.Errors{
 		CreateTag: status.Error(codes.Canceled, "context canceled"),
@@ -577,7 +527,8 @@ func TestWorkspacePrewarm_SubstrateGRPCCanceledStaysPreparing(t *testing.T) {
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "grpc-canceled-ws"},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
 			},
 		},
 	})
@@ -599,7 +550,8 @@ func TestWorkspacePrewarm_SubstrateGRPCCanceledStaysPreparing(t *testing.T) {
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "grpc-canceled-ws"},
 			Spec: &v1alpha1.WorkspaceSpec{
-				Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
 			},
 		},
 	})
@@ -614,7 +566,7 @@ func TestDeleteWorkspace_CoordinatesWithLazyEnsureSnapshotTag(t *testing.T) {
 	releaseLazySetup := make(chan struct{})
 	var lazyHookArmed atomic.Bool
 
-	coord := &testSetupCoordinator{
+	coord := &testSetupRunner{
 		fn: func(ctx context.Context, _, _ string) error {
 			if lazyHookArmed.Load() {
 				close(inLazySetup)
@@ -632,7 +584,7 @@ func TestDeleteWorkspace_CoordinatesWithLazyEnsureSnapshotTag(t *testing.T) {
 	ws, err := srv.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{
 		Workspace: &v1alpha1.Workspace{
 			Metadata: &v1alpha1.ObjectMeta{Name: "race-ws"},
-			Spec:     &v1alpha1.WorkspaceSpec{Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
+			Spec:     &v1alpha1.WorkspaceSpec{Profile: prewarmProfile, Setup: &v1alpha1.WorkspaceSetup{Commands: []string{"true"}}},
 		},
 	})
 	if err != nil {

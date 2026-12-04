@@ -29,13 +29,10 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/controller"
-	"github.com/google/ax/internal/runnerhttp"
 	"github.com/google/ax/internal/server"
-	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/store/postgres"
 	"github.com/google/ax/internal/substrate"
 	"github.com/google/ax/internal/telemetry"
-	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/grpc"
@@ -43,32 +40,20 @@ import (
 
 func main() {
 	var (
-		listenAddr                      string
-		runnerAddr                      string
-		metricsAddr                     string
-		storeURL                        string
-		substrateEndpoint               string
-		substrateAuthority              string
-		substrateTokenFile              string
-		substrateCAFile                 string
-		substrateInsecureTLS            bool
-		substratePlaintext              bool
-		defaultTemplate                 string
-		defaultTemplateAtespace         string
-		workerSelector                  string
-		defaultTaskImage                string
-		runnerVolumeImage               string
-		guestCapabilitiesImage          string
-		guestCapabilitiesRaw            string
-		guestCapabilitiesLauncherSHA256 string
-		runnerEndpoint                  string
-		actorJWTIssuer                  string
-		actorJWTAudience                string
-		enablePrewarm                   bool
+		listenAddr           string
+		metricsAddr          string
+		storeURL             string
+		substrateEndpoint    string
+		substrateAuthority   string
+		substrateTokenFile   string
+		substrateCAFile      string
+		substrateInsecureTLS bool
+		substratePlaintext   bool
+		routerURL            string
+		runnerVolumeImage    string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
-	flag.StringVar(&runnerAddr, "runner-addr", ":8081", "Internal HTTP listen address for pull-based runner assignment/events; empty disables it (env: AX_RUNNER_ADDR)")
 	flag.StringVar(&metricsAddr, "metrics-addr", ":9090", "Listen address for Prometheus /metrics; empty disables it")
 	flag.StringVar(&storeURL, "store", "postgres://ax@localhost:5432/ax?sslmode=disable", "PostgreSQL connection URL (env: AX_STORE). libpq variables such as PGPASSWORD fill in what it leaves out")
 	flag.StringVar(&substrateEndpoint, "substrate-endpoint", "api.ate-system.svc.cluster.local:443", "Agent Substrate Control API endpoint")
@@ -77,31 +62,12 @@ func main() {
 	flag.StringVar(&substrateCAFile, "substrate-ca-file", "", "Path to CA PEM file for Substrate TLS")
 	flag.BoolVar(&substrateInsecureTLS, "substrate-insecure-tls", false, "Skip Substrate TLS verification")
 	flag.BoolVar(&substratePlaintext, "substrate-plaintext", false, "Use insecure plaintext gRPC connection to Substrate")
-	flag.StringVar(&defaultTemplate, "template", "default-template", "Default Substrate ActorTemplate name")
-	flag.StringVar(&defaultTemplateAtespace, "template-atespace", v1alpha1.DefaultSystemNamespace, "Default Substrate ActorTemplate atespace")
-	flag.StringVar(&workerSelector, "worker-selector", "", "WorkerPool label=value selector for new AX actors (empty adds no actor-level constraint)")
-	flag.StringVar(&defaultTaskImage, "default-task-image", v1alpha1.DefaultTaskImage, "Container image for tasks that do not set spec.profile.image (env: AX_DEFAULT_TASK_IMAGE)")
-	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from; empty runs the runner baked into the task image (env: AX_RUNNER_VOLUME_IMAGE)")
-	flag.StringVar(&guestCapabilitiesImage, "guest-capabilities-image", "", "Exact digest-pinned guest image eligible for trusted-launcher AX_GUEST_CAPABILITIES (env: AX_GUEST_CAPABILITIES_IMAGE)")
-	flag.StringVar(&guestCapabilitiesRaw, "guest-capabilities", "", "Comma-separated Linux capabilities added to the matching guest container (env: AX_GUEST_CAPABILITIES)")
-	flag.StringVar(&guestCapabilitiesLauncherSHA256, "guest-capabilities-launcher-sha256", "", "SHA-256 of the trusted SDK launcher required for guest capabilities (env: AX_GUEST_CAPABILITIES_LAUNCHER_SHA256)")
-	flag.StringVar(&runnerEndpoint, "runner-endpoint", substrate.DefaultRunnerEndpoint, "In-cluster host:port of the :8081 runner service allowed in actor EgressPolicies (env: AX_RUNNER_ENDPOINT)")
-	flag.StringVar(&actorJWTIssuer, "actor-jwt-issuer", "https://idp.ate-system.svc", "Substrate OIDC issuer URL for verifying Actor JWTs on :8081 (env: AX_ACTOR_JWT_ISSUER)")
-	flag.StringVar(&actorJWTAudience, "actor-jwt-audience", substrate.DefaultRunnerAudience, "Expected OIDC audience for Actor JWTs on :8081 (env: AX_ACTOR_JWT_AUDIENCE)")
-	flag.BoolVar(&enablePrewarm, "enable-prewarm", false, "Enable Workspace snapshot pre-warming via the :8081 runner setup coordinator (env: AX_ENABLE_PREWARM)")
+	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
+	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.Parse()
-
-	workerSelectorLabels, err := parseWorkerSelector(workerSelector)
-	if err != nil {
-		slog.Error("invalid worker selector", "error", err)
-		os.Exit(1)
-	}
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
 		listenAddr = envAddr
-	}
-	if envRunnerAddr := os.Getenv("AX_RUNNER_ADDR"); envRunnerAddr != "" {
-		runnerAddr = envRunnerAddr
 	}
 	// TODO: Reject or warn on passwords embedded in the store URL. They end up
 	// in process args and pod specs; credentials should come from PGPASSWORD,
@@ -109,32 +75,8 @@ func main() {
 	if envStore := os.Getenv("AX_STORE"); envStore != "" {
 		storeURL = envStore
 	}
-	if envImage := os.Getenv("AX_DEFAULT_TASK_IMAGE"); envImage != "" {
-		defaultTaskImage = envImage
-	}
 	if envImage := os.Getenv("AX_RUNNER_VOLUME_IMAGE"); envImage != "" {
 		runnerVolumeImage = envImage
-	}
-	if envImage := os.Getenv("AX_GUEST_CAPABILITIES_IMAGE"); envImage != "" {
-		guestCapabilitiesImage = envImage
-	}
-	if envCapabilities := os.Getenv("AX_GUEST_CAPABILITIES"); envCapabilities != "" {
-		guestCapabilitiesRaw = envCapabilities
-	}
-	if envLauncher := os.Getenv("AX_GUEST_CAPABILITIES_LAUNCHER_SHA256"); envLauncher != "" {
-		guestCapabilitiesLauncherSHA256 = envLauncher
-	}
-	if envEndpoint := os.Getenv("AX_RUNNER_ENDPOINT"); envEndpoint != "" {
-		runnerEndpoint = envEndpoint
-	}
-	if envIssuer := os.Getenv("AX_ACTOR_JWT_ISSUER"); envIssuer != "" {
-		actorJWTIssuer = envIssuer
-	}
-	if envAud := os.Getenv("AX_ACTOR_JWT_AUDIENCE"); envAud != "" {
-		actorJWTAudience = envAud
-	}
-	if envPrewarm := os.Getenv("AX_ENABLE_PREWARM"); envPrewarm == "true" || envPrewarm == "1" {
-		enablePrewarm = true
 	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -144,9 +86,8 @@ func main() {
 		slog.Error("invalid runner volume image", "error", err)
 		os.Exit(1)
 	}
-	guestCapabilities, err := controller.ParseGuestCapabilitiesPolicy(guestCapabilitiesImage, guestCapabilitiesRaw, guestCapabilitiesLauncherSHA256)
-	if err != nil {
-		slog.Error("invalid guest capability policy", "error", err)
+	if err := validateRouterURL(routerURL); err != nil {
+		slog.Error("invalid router URL", "error", err)
 		os.Exit(1)
 	}
 
@@ -168,12 +109,7 @@ func main() {
 		"metricsAddr", metricsAddr,
 		"store", describeStore(storeURL),
 		"substrateEndpoint", substrateEndpoint,
-		"template", defaultTemplate,
-		"defaultTaskImage", defaultTaskImage,
 		"runnerVolumeImage", runnerVolumeImage,
-		"guestCapabilitiesImage", guestCapabilities.Image,
-		"guestCapabilities", guestCapabilities.Add,
-		"guestCapabilitiesLauncherSHA256", guestCapabilities.LauncherSHA256,
 	)
 
 	openCtx, openCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -186,13 +122,12 @@ func main() {
 	defer backend.Close()
 
 	subClient, err := substrate.NewClientWithOptions(substrate.ClientOptions{
-		Target:         substrateEndpoint,
-		Authority:      substrateAuthority,
-		TokenFile:      substrateTokenFile,
-		CAFile:         substrateCAFile,
-		InsecureTLS:    substrateInsecureTLS,
-		Plaintext:      substratePlaintext,
-		WorkerSelector: workerSelectorLabels,
+		Target:      substrateEndpoint,
+		Authority:   substrateAuthority,
+		TokenFile:   substrateTokenFile,
+		CAFile:      substrateCAFile,
+		InsecureTLS: substrateInsecureTLS,
+		Plaintext:   substratePlaintext,
 	}, grpc.WithStatsHandler(telemetry.ClientStatsHandler()))
 	if err != nil {
 		slog.Error("initializing substrate client", "error", err)
@@ -200,46 +135,18 @@ func main() {
 	}
 	defer subClient.Close()
 
-	var (
-		runnerSrv        *runnerhttp.Server
-		setupCoordinator controller.SetupCoordinator
-	)
-	if runnerAddr != "" {
-		oidcVerifier, err := runnerhttp.NewOIDCVerifier(runnerhttp.OIDCVerifierConfig{
-			Issuer:      actorJWTIssuer,
-			Audience:    actorJWTAudience,
-			CAFile:      substrateCAFile,
-			InsecureTLS: substrateInsecureTLS,
-		})
-		if err != nil {
-			slog.Error("initializing runner OIDC verifier", "error", err)
-			os.Exit(1)
-		}
-		taskApplier, _ := any(backend).(store.TaskApplier)
-		runnerSrv = runnerhttp.NewServer(runnerhttp.Options{
-			TaskApplier: taskApplier,
-			Store:       backend,
-			Verifier:    oidcVerifier,
-			ActorParker: subClient,
-		})
-		if enablePrewarm {
-			setupCoordinator = runnerSrv
-		}
-	}
-
-	reconciler := controller.NewTaskReconciler(subClient, defaultTemplate, defaultTemplateAtespace, defaultTaskImage)
-	reconciler.RunnerVolumeImage = runnerVolumeImage
-	reconciler.GuestCapabilities = guestCapabilities
+	manager := controller.NewTaskManager(subClient)
+	manager.RunnerVolumeImage = runnerVolumeImage
+	manager.RouterURL = routerURL
+	manager.GatewayStore = backend
 	workspaces := controller.NewWorkspaceManager(subClient, controller.WorkspaceManagerOptions{
-		Locker:           backend,
-		Store:            backend,
-		SetupCoordinator: setupCoordinator,
-		DefaultTaskImage: defaultTaskImage,
-		RunnerImage:      runnerVolumeImage,
-		RunnerEndpoint:   runnerEndpoint,
-		RunnerAudience:   actorJWTAudience,
+		Locker:      backend,
+		Store:       backend,
+		SetupRunner: controller.NewHTTPSetupRunner(routerURL),
+		RunnerImage: runnerVolumeImage,
 	})
-	srv := server.NewServer(backend, reconciler, server.Options{
+	manager.WorkspaceManager = workspaces
+	srv := server.NewServer(backend, manager, server.Options{
 		Locker:           backend,
 		WorkspaceManager: workspaces,
 	})
@@ -262,21 +169,6 @@ func main() {
 		}
 	}()
 
-	var runnerHTTPServer *http.Server
-	if runnerSrv != nil {
-		runnerHTTPServer = &http.Server{
-			Addr:              runnerAddr,
-			Handler:           runnerSrv.Handler(),
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		go func() {
-			if err := runnerHTTPServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				slog.Error("runner HTTP server failed", "error", err)
-				os.Exit(1)
-			}
-		}()
-	}
-
 	// Metrics get their own listener so the probe and API port stays as it is.
 	var metricsServer *http.Server
 	if metricsAddr != "" {
@@ -297,35 +189,27 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = httpServer.Shutdown(shutdownCtx)
-	if runnerHTTPServer != nil {
-		_ = runnerHTTPServer.Shutdown(shutdownCtx)
-	}
 	if metricsServer != nil {
 		_ = metricsServer.Shutdown(shutdownCtx)
 	}
 }
 
-func parseWorkerSelector(raw string) (map[string]string, error) {
-	if raw == "" {
-		return nil, nil
-	}
-
-	key, value, ok := strings.Cut(raw, "=")
-	if !ok || key == "" || value == "" || strings.Contains(value, "=") {
-		return nil, fmt.Errorf("%q must be one non-empty label=value pair", raw)
-	}
-	return map[string]string{key: value}, nil
-}
-
-// validateRunnerVolumeImage checks that a configured runner volume image is
-// pinned by digest, which Substrate requires of image volumes. Failing at
-// startup beats failing every task's template creation later.
+// validateRunnerVolumeImage checks that the runner volume image is pinned by
+// digest, which Substrate requires of image volumes, so it cannot be empty.
+// Failing at startup beats failing every task's template creation later.
 func validateRunnerVolumeImage(image string) error {
-	if image == "" {
-		return nil
-	}
 	if _, err := name.NewDigest(image); err != nil {
 		return fmt.Errorf("%q must be pinned by digest (name@sha256:...): %w", image, err)
+	}
+	return nil
+}
+
+// validateRouterURL checks that the router URL is an http:// or https:// URL,
+// so it cannot be empty. ax-server reaches every actor through the router, so
+// a URL that cannot work is rejected at startup.
+func validateRouterURL(routerURL string) error {
+	if !strings.HasPrefix(routerURL, "http://") && !strings.HasPrefix(routerURL, "https://") {
+		return fmt.Errorf("%q must be an http:// or https:// URL", routerURL)
 	}
 	return nil
 }

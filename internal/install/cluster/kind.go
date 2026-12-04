@@ -16,9 +16,11 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/google/ax/internal/install/executil"
@@ -64,11 +66,15 @@ func (p *KindProvider) Up(ctx context.Context, opts UpOptions) (Info, error) {
 		nodeImage = DefaultNodeImage
 	}
 
-	rt, kindBin, kubectlBin, err := p.resolveTools(ctx)
+	rt, kindBin, kubectlBin, err := p.resolveTools(ctx, name)
 	if err != nil {
 		return Info{}, err
 	}
 	if err := executil.CheckContainerHost(ctx, p.Runner, rt, p.Out); err != nil {
+		return Info{}, err
+	}
+	registries := loopbackRegistries(opts.Images)
+	if err := p.checkLocalRegistry(ctx, rt, registries, opts.LocalRegistry); err != nil {
 		return Info{}, err
 	}
 	if err := p.verifyContextOwnership(ctx, kubectlBin, name); err != nil {
@@ -155,11 +161,68 @@ func (p *KindProvider) Up(ctx context.Context, opts UpOptions) (Info, error) {
 	if err := p.configureNodes(ctx, rt, nodes); err != nil {
 		return Info{}, err
 	}
+	if err := p.configureLocalRegistry(ctx, rt, nodes, registries, opts.LocalRegistry); err != nil {
+		return Info{}, err
+	}
+	p.warnIfNoEgress(ctx, rt, nodes)
 
 	return Info{
 		Name:        name,
 		KubeContext: kubeCtx,
 	}, nil
+}
+
+// egressProbeURL is the registry that serves Agent Substrate's images, the
+// first images a new cluster pulls.
+const egressProbeURL = "https://ghcr.io/v2/"
+
+// warnIfNoEgress warns when a Kind node cannot reach the image registry.
+//
+// The host checks (executil.CheckContainerHost) cannot see this: the host
+// itself usually has network access, and what fails is traffic from a
+// container on the Kind network, for example on a host with IPv4 forwarding
+// off. Without the warning the first sign is an image pull that fails inside
+// the cluster while `ax local start` waits for a rollout.
+//
+// It is a warning and not an error, because a cluster that gets its images
+// from a registry mirror works without reaching the registry itself.
+func (p *KindProvider) warnIfNoEgress(ctx context.Context, rt executil.ContainerRuntime, nodes []string) {
+	if len(nodes) == 0 {
+		return
+	}
+	node := nodes[0]
+	// The request runs in the node's network namespace, like the node's image
+	// pulls. Any HTTP answer, such as 401, means the registry is reachable.
+	res, err := p.Runner.Run(ctx, executil.Spec{
+		Name: rt.Binary,
+		Args: []string{"exec", node, "curl", "--silent", "--show-error", "--output", "/dev/null",
+			"--connect-timeout", "5", "--max-time", "10", egressProbeURL},
+	})
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	if res.ExitCode == 126 || res.ExitCode == 127 {
+		// The node image has no curl: nothing was learned.
+		return
+	}
+	detail := strings.TrimSpace(res.Stderr)
+	if i := strings.LastIndex(detail, "\n"); i >= 0 {
+		detail = strings.TrimSpace(detail[i+1:])
+	}
+	if detail == "" {
+		detail = err.Error()
+	}
+	cause := "Check for a proxy that containers do not use, or a firewall."
+	if !rt.IsPodman {
+		if fwd, fwdErr := p.Runner.Run(ctx, executil.Spec{
+			Name: rt.Binary,
+			Args: []string{"info", "--format", "{{.IPv4Forwarding}}"},
+		}); fwdErr == nil && strings.TrimSpace(fwd.Stdout) == "false" {
+			cause = "The Docker host has IPv4 forwarding off ('docker info' reports IPv4Forwarding: false), so its containers have no outbound network: turn on net.ipv4.ip_forward on the host, or use a host that allows it."
+		}
+	}
+	fmt.Fprintf(p.Out, "==> Warning: Kind node %s cannot reach %s (%s). The cluster pulls its images through this node, so the install is likely to fail on image pulls. %s\n",
+		node, egressProbeURL, detail, cause)
 }
 
 // Stop halts the Kind node containers (preserving cluster etcd and PVC state)
@@ -173,7 +236,7 @@ func (p *KindProvider) Stop(ctx context.Context, name string) error {
 	_ = tunnel.StopTunnelByContext(name)
 	_ = tunnel.StopTunnelByContext("kind-" + name)
 
-	rt, kindBin, _, err := p.resolveTools(ctx)
+	rt, kindBin, _, err := p.resolveTools(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -207,17 +270,21 @@ func (p *KindProvider) Status(ctx context.Context, name string) (Status, error) 
 		AXStatus:        "N/A",
 	}
 
-	rt, kindBin, kubectlBin, err := p.resolveTools(ctx)
+	rt, kindBin, kubectlBin, err := p.resolveTools(ctx, name)
 	if err != nil {
 		return st, err
 	}
 	nodes, err := p.listNodes(ctx, rt, kindBin, name)
-	if err != nil || len(nodes) == 0 {
+	if err != nil {
+		return st, fmt.Errorf("listing the nodes of kind cluster %q with %s: %w", name, rt.Binary, err)
+	}
+	if len(nodes) == 0 {
 		return st, nil
 	}
 	st.Name = name
 	st.KubeContext = kubeCtx
 	st.Nodes = nodes
+	st.Runtime = rt
 
 	allRunning := true
 	for _, node := range nodes {
@@ -233,17 +300,22 @@ func (p *KindProvider) Status(ctx context.Context, name string) (Status, error) 
 	}
 	st.State = StateRunning
 
-	// Probe Substrate control plane readiness.
+	// Probe Substrate control plane and dataplane readiness.
 	if res, err := p.Runner.Run(ctx, executil.Spec{
 		Name: kubectlBin,
 		Args: []string{"--context", kubeCtx, "-n", "ate-system", "get", "deployment", "ate-api-server", "-o", "jsonpath={.status.availableReplicas}/{.spec.replicas}"},
 	}); err == nil && strings.TrimSpace(res.Stdout) != "" {
-		st.SubstrateStatus = fmt.Sprintf("ate-api-server (%s available)", formatReplicaRatio(res.Stdout))
-		if sysctlRes, sysctlErr := p.Runner.Run(ctx, executil.Spec{
-			Name: rt.Binary,
-			Args: []string{"exec", nodes[0], "sysctl", "-n", "net.ipv4.conf.all.proxy_arp"},
-		}); sysctlErr == nil && strings.TrimSpace(sysctlRes.Stdout) == "0" {
-			st.SubstrateStatus += " [degraded: node sysctls reset after restart; run 'ax local start' to restore]"
+		// When all is well the line is "ate-api-server (1/1 available)".
+		// Otherwise it names only what is wrong, for example
+		// "degraded: atenet-router (0/1 available)".
+		apiServer := fmt.Sprintf("ate-api-server (%s available)", formatReplicaRatio(res.Stdout))
+		var unavailable []string
+		if !replicaRatioAvailable(res.Stdout) {
+			unavailable = append(unavailable, apiServer)
+		}
+		st.SubstrateStatus = apiServer
+		if note := p.substrateDegradedNote(ctx, rt, kubectlBin, kubeCtx, nodes[0], unavailable); note != "" {
+			st.SubstrateStatus = "degraded: " + note
 		}
 	} else {
 		st.SubstrateStatus = "NotInstalled"
@@ -273,6 +345,128 @@ func formatReplicaRatio(raw string) string {
 	return s
 }
 
+// replicaRatioAvailable reports whether raw, "<available>/<wanted>" with an
+// empty <available> for none, has every wanted replica available.
+func replicaRatioAvailable(raw string) bool {
+	available, wanted, _ := strings.Cut(strings.TrimSpace(raw), "/")
+	w, err := strconv.Atoi(wanted)
+	if err != nil {
+		return true
+	}
+	a, _ := strconv.Atoi(available)
+	return a >= w
+}
+
+// substrateWorkload names a Kubernetes workload that Agent Substrate needs in
+// order to run and reach actors on a local cluster. ate-api-server is omitted
+// because Status already prints its replica ratio at the start of
+// SubstrateStatus.
+type substrateWorkload struct {
+	namespace string
+	kind      string // lowercase Kubernetes resource kind ("deployment", "statefulset", "daemonset")
+	name      string
+}
+
+// substrateWorkloads lists the workloads installed by
+// internal/install/substrate.Bootstrap, other than ate-api-server and the
+// telemetry stack in otel-system, which Substrate runs without.
+//
+// The list has to follow the manifests in internal/install/substrate/manifests:
+// a workload that a new Substrate version adds is not looked at until it is
+// listed here. TestSubstrateWorkloadsMatchManifests fails when the two differ.
+var substrateWorkloads = []substrateWorkload{
+	{namespace: "podcertificate-controller-system", kind: "deployment", name: "podcertificate-controller"},
+	{namespace: "ate-system", kind: "statefulset", name: "postgres"},
+	{namespace: "ate-system", kind: "deployment", name: "ate-idp-server"},
+	{namespace: "ate-system", kind: "deployment", name: "ate-controller"},
+	{namespace: "ate-system", kind: "deployment", name: "atenet-router"},
+	{namespace: "ate-system", kind: "deployment", name: "atenet-egress"},
+	{namespace: "ate-system", kind: "deployment", name: "k8s-credential-provider"},
+	{namespace: "ate-system", kind: "deployment", name: "rustfs"},
+	{namespace: "ate-system", kind: "daemonset", name: "atelet"},
+	{namespace: "ate-workers", kind: "deployment", name: "ax-workers"},
+}
+
+// substrateDegradedNote returns what SubstrateStatus says after "degraded: ",
+// or "" when nothing is wrong: unavailable (ate-api-server, when it is not
+// fully available) and the other Substrate workloads that are not, and the
+// node sysctls when a restart of the node container reset them.
+//
+// It names the unready workloads and no command. A workload is usually
+// unready because its pods are still starting or being restarted, and
+// `ax local start` does not restart a pod that stays unready.
+func (p *KindProvider) substrateDegradedNote(ctx context.Context, rt executil.ContainerRuntime, kubectlBin, kubeCtx, node string, unavailable []string) string {
+	var problems []string
+	if res, err := p.Runner.Run(ctx, executil.Spec{
+		Name: kubectlBin,
+		Args: []string{"--context", kubeCtx, "get", "deployments,statefulsets,daemonsets", "-A", "-o", "json"},
+	}); err == nil {
+		unavailable = append(unavailable, unreadySubstrateWorkloads(res.Stdout)...)
+	}
+	if len(unavailable) > 0 {
+		problems = append(problems, strings.Join(unavailable, ", "))
+	}
+	if sysctlRes, sysctlErr := p.Runner.Run(ctx, executil.Spec{
+		Name: rt.Binary,
+		Args: []string{"exec", node, "sysctl", "-n", "net.ipv4.conf.all.proxy_arp"},
+	}); sysctlErr == nil && strings.TrimSpace(sysctlRes.Stdout) == "0" {
+		problems = append(problems, "node sysctls reset after restart; run 'ax local start' to restore")
+	}
+	return strings.Join(problems, "; ")
+}
+
+// unreadySubstrateWorkloads reads the JSON of a list of Deployments,
+// StatefulSets and DaemonSets, and describes each workload of
+// substrateWorkloads in it that has fewer ready pods than it wants, as
+// "<name> (<ready>/<wanted> available)". A workload that
+// is not in the list is left out.
+func unreadySubstrateWorkloads(rawJSON string) []string {
+	var list struct {
+		Items []struct {
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			} `json:"metadata"`
+			Spec struct {
+				Replicas *int `json:"replicas"`
+			} `json:"spec"`
+			Status struct {
+				AvailableReplicas      int `json:"availableReplicas"`
+				DesiredNumberScheduled int `json:"desiredNumberScheduled"`
+				NumberAvailable        int `json:"numberAvailable"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &list); err != nil {
+		return nil
+	}
+
+	var out []string
+	for _, w := range substrateWorkloads {
+		for _, item := range list.Items {
+			if item.Metadata.Namespace != w.namespace || strings.ToLower(item.Kind) != w.kind || item.Metadata.Name != w.name {
+				continue
+			}
+			var ready, wanted int
+			if w.kind == "daemonset" {
+				wanted, ready = item.Status.DesiredNumberScheduled, item.Status.NumberAvailable
+			} else {
+				// Kubernetes defaults spec.replicas to 1.
+				wanted, ready = 1, item.Status.AvailableReplicas
+				if item.Spec.Replicas != nil {
+					wanted = *item.Spec.Replicas
+				}
+			}
+			if ready < wanted {
+				out = append(out, fmt.Sprintf("%s (%d/%d available)", w.name, ready, wanted))
+			}
+			break
+		}
+	}
+	return out
+}
+
 // Delete destroys the Kind cluster and removes its kubeconfig context.
 func (p *KindProvider) Delete(ctx context.Context, name string) error {
 	if name == "" {
@@ -283,7 +477,7 @@ func (p *KindProvider) Delete(ctx context.Context, name string) error {
 	_ = tunnel.StopTunnelByContext(name)
 	_ = tunnel.StopTunnelByContext("kind-" + name)
 
-	rt, kindBin, kubectlBin, err := p.resolveTools(ctx)
+	rt, kindBin, kubectlBin, err := p.resolveTools(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -342,8 +536,13 @@ kubeadmConfigPatches:
 `
 }
 
-func (p *KindProvider) resolveTools(ctx context.Context) (executil.ContainerRuntime, string, string, error) {
-	rt, err := executil.ResolveContainerRuntime(ctx, p.Runner)
+// resolveTools returns the container runtime of the Kind cluster called name,
+// and the kind and kubectl binaries. With more than one engine running (and no
+// CONTAINER_CLI), the runtime is the first one that has the cluster, so that a
+// cluster created with, say, CONTAINER_CLI=podman is found without it; if none
+// has it, the runtime is the one that ResolveContainerRuntime prefers.
+func (p *KindProvider) resolveTools(ctx context.Context, name string) (executil.ContainerRuntime, string, string, error) {
+	rts, err := executil.RunningContainerRuntimes(ctx, p.Runner)
 	if err != nil {
 		return executil.ContainerRuntime{}, "", "", err
 	}
@@ -354,6 +553,15 @@ func (p *KindProvider) resolveTools(ctx context.Context) (executil.ContainerRunt
 	kubectlBin, err := executil.EnsureKubectl(ctx, p.Runner, p.ToolURLs, p.Out)
 	if err != nil {
 		return executil.ContainerRuntime{}, "", "", err
+	}
+	rt := rts[0]
+	if len(rts) > 1 {
+		for _, candidate := range rts {
+			if nodes, err := p.listNodes(ctx, candidate, kindBin, name); err == nil && len(nodes) > 0 {
+				rt = candidate
+				break
+			}
+		}
 	}
 	return rt, kindBin, kubectlBin, nil
 }

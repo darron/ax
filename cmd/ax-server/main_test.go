@@ -15,7 +15,6 @@
 package main
 
 import (
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -25,7 +24,7 @@ func TestValidateRunnerVolumeImage(t *testing.T) {
 		image   string
 		wantErr bool
 	}{
-		{image: ""},
+		{image: "", wantErr: true},
 		{image: "ghcr.io/google/ax/ax-runner-volume@sha256:" + strings.Repeat("a", 64)},
 		{image: "ghcr.io/google/ax/ax-runner-volume:latest", wantErr: true},
 		{image: "ghcr.io/google/ax/ax-runner-volume", wantErr: true},
@@ -36,30 +35,19 @@ func TestValidateRunnerVolumeImage(t *testing.T) {
 	}
 }
 
-func TestParseWorkerSelector(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		want    map[string]string
-		wantErr bool
+func TestValidateRouterURL(t *testing.T) {
+	for _, tt := range []struct {
+		routerURL string
+		wantErr   bool
 	}{
-		{name: "empty selector"},
-		{name: "label and value", input: "pool=isolated", want: map[string]string{"pool": "isolated"}},
-		{name: "missing value", input: "pool=", wantErr: true},
-		{name: "missing key", input: "=isolated", wantErr: true},
-		{name: "missing equals", input: "isolated", wantErr: true},
-		{name: "multiple equals", input: "pool=isolated=extra", wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseWorkerSelector(tt.input)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("parseWorkerSelector(%q) error = %v, want error %v", tt.input, err, tt.wantErr)
-			}
-			if err == nil && !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("parseWorkerSelector(%q) = %v, want %v", tt.input, got, tt.want)
-			}
-		})
+		{routerURL: "https://atenet-router.ate-system.svc.cluster.local:443"},
+		{routerURL: "http://127.0.0.1:8080"},
+		{routerURL: "", wantErr: true},
+		{routerURL: "atenet-router.ate-system.svc.cluster.local:443", wantErr: true},
+	} {
+		if err := validateRouterURL(tt.routerURL); (err != nil) != tt.wantErr {
+			t.Errorf("validateRouterURL(%q) = %v, want error: %v", tt.routerURL, err, tt.wantErr)
+		}
 	}
 }
 

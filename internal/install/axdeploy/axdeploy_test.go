@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/ax/internal/install/executil"
 	"github.com/google/ax/internal/tunnel"
+	"github.com/google/ax/internal/version"
 )
 
 func TestEnsureDigestPinnedWithBearerChallenge(t *testing.T) {
@@ -46,9 +47,9 @@ func TestEnsureDigestPinnedWithBearerChallenge(t *testing.T) {
 		case "/token":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"token":"test-jwt"}`))
-		case "/v2/google/ax/ax-task-runner/manifests/v0.1.0":
+		case "/v2/google/ax/ax-runner/manifests/v0.1.0":
 			if r.Header.Get("Authorization") != "Bearer test-jwt" {
-				w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="ghcr.io",scope="repository:google/ax/ax-task-runner:pull"`, srvURL))
+				w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="ghcr.io",scope="repository:google/ax/ax-runner:pull"`, srvURL))
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -67,7 +68,7 @@ func TestEnsureDigestPinnedWithBearerChallenge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	imgRef := u.Host + "/google/ax/ax-task-runner:v0.1.0"
+	imgRef := u.Host + "/google/ax/ax-runner:v0.1.0"
 	pinned, err := EnsureDigestPinned(context.Background(), imgRef, srv.Client())
 	if err != nil {
 		t.Fatalf("EnsureDigestPinned: %v", err)
@@ -156,8 +157,8 @@ func TestMutateNamespacePolicyYAML(t *testing.T) {
 func TestEnsureDigestPinnedValidatesReferences(t *testing.T) {
 	const validDigest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	for _, alreadyPinned := range []string{
-		"ghcr.io/google/ax/ax-task-runner@" + validDigest,
-		"ghcr.io/google/ax/ax-task-runner:v0.1.0@" + validDigest,
+		"ghcr.io/google/ax/ax-runner@" + validDigest,
+		"ghcr.io/google/ax/ax-runner:v0.1.0@" + validDigest,
 	} {
 		got, err := EnsureDigestPinned(context.Background(), alreadyPinned, nil)
 		if err != nil || got != alreadyPinned {
@@ -168,9 +169,9 @@ func TestEnsureDigestPinnedValidatesReferences(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"@" + validDigest,
-		"ghcr.io/google/ax/ax-task-runner:@" + validDigest,
-		"ghcr.io/google/ax/ax-task-runner@sha256:not64hex",
-		"ghcr.io/google/ax/ax-task-runner:v1\nevil: true",
+		"ghcr.io/google/ax/ax-runner:@" + validDigest,
+		"ghcr.io/google/ax/ax-runner@sha256:not64hex",
+		"ghcr.io/google/ax/ax-runner:v1\nevil: true",
 	} {
 		if _, err := EnsureDigestPinned(context.Background(), bad, nil); err == nil {
 			t.Fatalf("EnsureDigestPinned(%q) succeeded, want validation error", bad)
@@ -262,54 +263,104 @@ func TestReconcileCredProviderPolicyUsesMergePatch(t *testing.T) {
 
 func TestResolveImageInputsGateAndEnvFallback(t *testing.T) {
 	t.Setenv("AX_SERVER_IMAGE", "")
-	t.Setenv("AX_DEFAULT_TASK_IMAGE", "")
 	t.Setenv("AX_RUNNER_VOLUME_IMAGE", "")
 
-	if _, _, _, err := ResolveImageInputs("", "", ""); err == nil || !strings.Contains(err.Error(), "--server-image") {
+	if _, _, err := ResolveImageInputs("", ""); err == nil || !strings.Contains(err.Error(), "--server-image") {
 		t.Fatalf("expected --server-image gate error when unset, got: %v", err)
 	}
 
-	srv, task, runner, err := ResolveImageInputs("ghcr.io/google/ax/ax-server:v0.1.0", "", "")
-	if err != nil || srv != "ghcr.io/google/ax/ax-server:v0.1.0" || task != "" || runner != "" {
-		t.Fatalf("expected server-only input to succeed with the optional images empty, got (%q, %q, %q, %v)", srv, task, runner, err)
+	if _, _, err := ResolveImageInputs("ghcr.io/google/ax/ax-server:v0.1.0", ""); err == nil || !strings.Contains(err.Error(), "--runner-volume-image") {
+		t.Fatalf("expected --runner-volume-image gate error when unset, got: %v", err)
 	}
 
 	t.Setenv("AX_SERVER_IMAGE", "ghcr.io/google/ax/ax-server:v0.1.0")
-	t.Setenv("AX_DEFAULT_TASK_IMAGE", "ghcr.io/agentexecutor/claude-code:v1")
 	t.Setenv("AX_RUNNER_VOLUME_IMAGE", "ghcr.io/google/ax/ax-runner-volume:v0.1.0")
-	srv, task, runner, err = ResolveImageInputs("", "", "")
+	srv, runner, err := ResolveImageInputs("", "")
 	if err != nil {
 		t.Fatalf("ResolveImageInputs from env: %v", err)
 	}
-	if srv != "ghcr.io/google/ax/ax-server:v0.1.0" || task != "ghcr.io/agentexecutor/claude-code:v1" || runner != "ghcr.io/google/ax/ax-runner-volume:v0.1.0" {
-		t.Fatalf("got (%q, %q, %q)", srv, task, runner)
+	if srv != "ghcr.io/google/ax/ax-server:v0.1.0" || runner != "ghcr.io/google/ax/ax-runner-volume:v0.1.0" {
+		t.Fatalf("got (%q, %q)", srv, runner)
 	}
 
 	// An explicit flag wins over the environment.
-	_, _, runner, err = ResolveImageInputs("", "", " ghcr.io/example/runner-volume:dev ")
+	_, runner, err = ResolveImageInputs("", " ghcr.io/example/runner-volume:dev ")
 	if err != nil || runner != "ghcr.io/example/runner-volume:dev" {
 		t.Fatalf("expected the flag to override $AX_RUNNER_VOLUME_IMAGE, got (%q, %v)", runner, err)
+	}
+
+	// Release builds default to their matching version tag while honoring env and flags.
+	origVersion := version.Version
+	origDigest := version.ServerImageDigest
+	origRunnerDigest := version.RunnerVolumeImageDigest
+	version.Version = "v0.4.0-rc.2"
+	version.ServerImageDigest = ""
+	version.RunnerVolumeImageDigest = ""
+	t.Cleanup(func() {
+		version.Version = origVersion
+		version.ServerImageDigest = origDigest
+		version.RunnerVolumeImageDigest = origRunnerDigest
+	})
+
+	t.Setenv("AX_SERVER_IMAGE", "")
+	t.Setenv("AX_RUNNER_VOLUME_IMAGE", "")
+	srv, runner, err = ResolveImageInputs("", "")
+	if err != nil || srv != "ghcr.io/google/ax/ax-server:v0.4.0-rc.2" || runner != "ghcr.io/google/ax/ax-runner-volume:v0.4.0-rc.2" {
+		t.Fatalf("expected tag-only fallback when the image digests are unset, got (%q, %q, %v)", srv, runner, err)
+	}
+
+	// When stamped with the image digests by the release workflow, release builds
+	// default to the digest-pinned references directly (no runtime tag lookup).
+	const stampedDigest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	const stampedRunnerDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	version.ServerImageDigest = stampedDigest
+	version.RunnerVolumeImageDigest = stampedRunnerDigest
+	wantPinned := "ghcr.io/google/ax/ax-server:v0.4.0-rc.2@" + stampedDigest
+	wantRunnerPinned := "ghcr.io/google/ax/ax-runner-volume:v0.4.0-rc.2@" + stampedRunnerDigest
+	srv, runner, err = ResolveImageInputs("", "")
+	if err != nil || srv != wantPinned || runner != wantRunnerPinned {
+		t.Fatalf("expected digest-pinned release default images, got (%q, %q, %v), want (%q, %q)", srv, runner, err, wantPinned, wantRunnerPinned)
+	}
+	pinned, runnerPinned, err := resolveImages(context.Background(), InstallOptions{})
+	if err != nil || pinned != wantPinned || runnerPinned != wantRunnerPinned {
+		t.Fatalf("expected resolveImages to keep stamped digests without network lookup, got (%q, %q, %v)", pinned, runnerPinned, err)
+	}
+
+	t.Setenv("AX_SERVER_IMAGE", "ghcr.io/example/ax-server:custom")
+	srv, _, err = ResolveImageInputs("", "")
+	if err != nil || srv != "ghcr.io/example/ax-server:custom" {
+		t.Fatalf("expected $AX_SERVER_IMAGE to override release default, got (%q, %v)", srv, err)
+	}
+	srv, _, err = ResolveImageInputs("ghcr.io/example/ax-server:flag", "")
+	if err != nil || srv != "ghcr.io/example/ax-server:flag" {
+		t.Fatalf("expected explicit flag to override env and release default, got (%q, %v)", srv, err)
+	}
+
+	// Stamping ServerImageDigest alone on a dev build must not bypass the dev gate.
+	version.Version = "dev"
+	t.Setenv("AX_SERVER_IMAGE", "")
+	if _, _, err := ResolveImageInputs("", ""); err == nil {
+		t.Fatal("expected dev build to stay gated even if ServerImageDigest is set")
 	}
 }
 
 func TestResolveImagesPinsRunnerVolumeImage(t *testing.T) {
 	t.Setenv("AX_SERVER_IMAGE", "")
-	t.Setenv("AX_DEFAULT_TASK_IMAGE", "")
 	t.Setenv("AX_RUNNER_VOLUME_IMAGE", "")
 
 	const digest = "@sha256:5382526a63b0cabf694ac3e0b7ac5fe95c94975c563677e7078169f05ff911b0"
 	srvIn := "ghcr.io/google/ax/ax-server" + digest
 	runnerIn := "ghcr.io/google/ax/ax-runner-volume" + digest
 
-	srv, task, runner, err := resolveImages(context.Background(), InstallOptions{ServerImage: srvIn, RunnerVolumeImage: runnerIn})
+	srv, runner, err := resolveImages(context.Background(), InstallOptions{ServerImage: srvIn, RunnerVolumeImage: runnerIn})
 	if err != nil {
 		t.Fatalf("resolveImages: %v", err)
 	}
-	if srv != srvIn || task != "" || runner != runnerIn {
-		t.Fatalf("got (%q, %q, %q), want (%q, \"\", %q)", srv, task, runner, srvIn, runnerIn)
+	if srv != srvIn || runner != runnerIn {
+		t.Fatalf("got (%q, %q), want (%q, %q)", srv, runner, srvIn, runnerIn)
 	}
 
-	if _, _, _, err := resolveImages(context.Background(), InstallOptions{ServerImage: srvIn, RunnerVolumeImage: "not a valid ref"}); err == nil {
+	if _, _, err := resolveImages(context.Background(), InstallOptions{ServerImage: srvIn, RunnerVolumeImage: "not a valid ref"}); err == nil {
 		t.Fatal("expected an invalid runner volume image reference to fail")
 	}
 }

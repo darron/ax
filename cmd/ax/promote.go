@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/google/ax/internal/tunnel"
@@ -129,7 +130,7 @@ func runPromote(serverURL, atespace string, args []string) error {
 	// The environment describes the source, so it plays no part in reaching
 	// the target.
 	endResolve := activeTrace.startStep("resolve target ax-server address")
-	targetURL, err := tunnel.EnsureServerURL(tunnel.Options{ServerURL: flags.toServer, Context: flags.to, Namespace: flags.toNamespace, IgnoreEnv: true})
+	targetURL, err := tunnel.EnsureServerURL(context.Background(), tunnel.Options{ServerURL: flags.toServer, Context: flags.to, Namespace: flags.toNamespace, Kubectl: ensureKubectl})
 	endResolve(err)
 	if err != nil {
 		return err
@@ -166,9 +167,10 @@ func runPromote(serverURL, atespace string, args []string) error {
 		return fmt.Errorf("getting task %q: %w", name, err)
 	}
 
-	// A gateway the target already has is the target's own policy under that
-	// name, so it is reused as it is.
-	if gwName := task.GetSpec().GetGateway().GetName(); gwName != "" {
+	// addGateway adds the step for a gateway that the target needs. A gateway
+	// the target already has is the target's own policy under that name, so it
+	// is reused as it is.
+	addGateway := func(gwName string) error {
 		_, err := target.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Atespace: targetAtespace, Name: gwName})
 		switch {
 		case err == nil:
@@ -191,6 +193,13 @@ func runPromote(serverURL, atespace string, args []string) error {
 		default:
 			return fmt.Errorf("getting gateway %q on the target: %w", gwName, err)
 		}
+		return nil
+	}
+	taskGateway := task.GetSpec().GetGateway().GetName()
+	if taskGateway != "" {
+		if err := addGateway(taskGateway); err != nil {
+			return err
+		}
 	}
 
 	if wsName := task.GetSpec().GetWorkspace().GetName(); wsName != "" {
@@ -205,6 +214,14 @@ func runPromote(serverURL, atespace string, args []string) error {
 		}
 		if outcome == "configured" {
 			return fmt.Errorf("workspace %s/%s on the target has a different spec, and workspaces are immutable", targetAtespace, wsName)
+		}
+		// The target sets a new workspace up through the gateway that its setup
+		// names. A workspace the target already has does not need it.
+		setupGateway := ws.GetSpec().GetSetup().GetGateway().GetName()
+		if outcome == "created" && setupGateway != "" && setupGateway != taskGateway {
+			if err := addGateway(setupGateway); err != nil {
+				return err
+			}
 		}
 		ws.Metadata = manifestMetadata(ws.Metadata, targetAtespace)
 		steps = append(steps, step{resource: "workspace.ax.io/" + wsName, outcome: outcome, do: func() error {
@@ -227,7 +244,7 @@ func runPromote(serverURL, atespace string, args []string) error {
 	default:
 		outcome = "replaced"
 	}
-	// CreateTask would keep the status, such as the source's WorkspaceReady.
+	// The target assigns its own status.
 	task.Metadata, task.Status = manifestMetadata(task.Metadata, targetAtespace), nil
 	steps = append(steps, step{resource: "task.ax.io/" + name, outcome: outcome, do: func() error {
 		if outcome == "replaced" {
@@ -279,8 +296,13 @@ func runPromote(serverURL, atespace string, args []string) error {
 func credentialURIs(gw *v1alpha1.Gateway) []string {
 	var uris []string
 	for _, rule := range gw.GetSpec().GetEgress() {
-		for _, header := range rule.GetHttps().GetEffects().GetReplaceHeaders() {
-			uris = append(uris, header.GetCredentialUri())
+		// The headers that an http or an https rule replaces.
+		headers := slices.Concat(rule.GetHttp().GetEffects().GetReplaceHeaders(), rule.GetHttps().GetEffects().GetReplaceHeaders())
+		for _, header := range headers {
+			// A header has either a credential URI or an actor JWT.
+			if uri := header.GetCredentialUri(); uri != "" {
+				uris = append(uris, uri)
+			}
 		}
 	}
 	return uris

@@ -16,11 +16,14 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/controller"
@@ -35,6 +38,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -44,29 +48,28 @@ type Options struct {
 	// ax-server replicas; it defaults to an in-process lock.MemoryLocker.
 	Locker lock.Locker
 	// WorkspaceManager manages Workspace snapshot pre-warming and Tag cleanup.
-	// When omitted, NewServer constructs one backed by reconciler's Substrate
-	// client and Locker (with pre-warming gated off until a SetupCoordinator is
-	// provided).
+	// When omitted, NewServer constructs one backed by taskManager's Substrate
+	// client and Locker; it has no SetupRunner, so it does not pre-warm.
 	WorkspaceManager *controller.WorkspaceManager
 }
 
 // Server provides the gRPC API for AX.
 type Server struct {
 	v1alpha1.UnimplementedAXServer
-	store      store.Store
-	locker     lock.Locker
-	reconciler *controller.TaskReconciler
-	workspaces *controller.WorkspaceManager
-	// substrate is the reconciler's client. It is read for the parts of a
+	store       store.Store
+	locker      lock.Locker
+	taskManager *controller.TaskManager
+	workspaces  *controller.WorkspaceManager
+	// substrate is the taskManager's client. It is read for the parts of a
 	// task's status owned by its actor, which the store never holds.
 	substrate  *substrate.Client
 	grpcServer *grpc.Server
 }
 
 // NewServer creates a new AX API server.
-func NewServer(s store.Store, reconciler *controller.TaskReconciler, opts ...Options) *Server {
-	if reconciler == nil || reconciler.Client() == nil {
-		panic("server: NewServer requires a non-nil TaskReconciler with a Substrate client")
+func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Options) *Server {
+	if taskManager == nil || taskManager.Client() == nil {
+		panic("server: NewServer requires a non-nil TaskManager with a Substrate client")
 	}
 	var opt Options
 	if len(opts) > 0 {
@@ -78,19 +81,18 @@ func NewServer(s store.Store, reconciler *controller.TaskReconciler, opts ...Opt
 	}
 	workspaces := opt.WorkspaceManager
 	if workspaces == nil {
-		workspaces = controller.NewWorkspaceManager(reconciler.Client(), controller.WorkspaceManagerOptions{
-			Locker:           locker,
-			Store:            s,
-			DefaultTaskImage: reconciler.DefaultTaskImage(),
+		workspaces = controller.NewWorkspaceManager(taskManager.Client(), controller.WorkspaceManagerOptions{
+			Locker: locker,
+			Store:  s,
 		})
 	}
 
 	srv := &Server{
-		store:      s,
-		locker:     locker,
-		reconciler: reconciler,
-		workspaces: workspaces,
-		substrate:  reconciler.Client(),
+		store:       s,
+		locker:      locker,
+		taskManager: taskManager,
+		workspaces:  workspaces,
+		substrate:   taskManager.Client(),
 	}
 	srv.grpcServer = grpc.NewServer(grpc.StatsHandler(telemetry.ServerStatsHandler(func() map[string]grpc.ServiceInfo {
 		return srv.grpcServer.GetServiceInfo()
@@ -128,10 +130,7 @@ func (s *Server) GetTask(ctx context.Context, req *v1alpha1.GetTaskRequest) (*v1
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
+	atespace := atespaceOrDefault(req.Atespace)
 	task, err := s.getTask(ctx, atespace, req.Name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -143,48 +142,45 @@ func (s *Server) GetTask(ctx context.Context, req *v1alpha1.GetTaskRequest) (*v1
 }
 
 func (s *Server) ListTasks(ctx context.Context, req *v1alpha1.ListTasksRequest) (*v1alpha1.ListTasksResponse, error) {
-	atespace := ""
-	limit := int64(50)
-	offset := int64(0)
-	if req != nil {
-		atespace = req.Atespace
-		if req.Limit > 0 {
-			limit = req.Limit
-		}
-		if req.Offset >= 0 {
-			offset = req.Offset
-		}
+	if errs := apivalidation.ValidateListTasksRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
 	}
-	tasks, err := s.listTasks(ctx, atespace, limit, offset)
+	atespace := req.GetAtespace()
+	offset, size, err := pageStart(atespace, req.GetPageSize(), req.GetPageToken())
+	if err != nil {
+		return nil, err
+	}
+	// One task more than the page shows whether another page follows.
+	tasks, err := s.listTasks(ctx, atespace, size+1, offset)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing tasks: %v", err)
 	}
-	return &v1alpha1.ListTasksResponse{Tasks: tasks}, nil
+	tasks, next := pageOf(tasks, atespace, offset, size)
+	return &v1alpha1.ListTasksResponse{Tasks: tasks, NextPageToken: next}, nil
 }
 
 func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest) (*v1alpha1.Task, error) {
-	if req == nil || req.Task == nil {
+	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "task required")
 	}
+	// status is server-assigned; always ignore any client-supplied value. It
+	// is cleared first, so validation does not check it.
+	if req.Task != nil { // otherwise validation will flag it
+		req.Task.Status = nil
+	}
+	// Validate the request, including the object within it.
+	if errs := apivalidation.ValidateCreateTaskRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
+	}
 	task := req.Task
-	if err := apivalidation.ValidateTask(task); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	// Tasks are immutable, so reject fields whose runtime enforcement has not
-	// landed yet (ateTemplate.name requires pull-based runner assignment; retry
-	// requires runner exit events and the retry loop) rather than silently
-	// storing settings that nothing honors.
-	if field := firstUnimplementedTaskField(task.GetSpec()); field != "" {
-		return nil, status.Errorf(codes.Unimplemented, "%s is not supported yet", field)
-	}
 	if task.Metadata == nil {
 		task.Metadata = &v1alpha1.ObjectMeta{}
 	}
-	atespace := task.Metadata.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-		task.Metadata.Atespace = atespace
-	}
+	// metadata.uid and the timestamps are server-assigned; always ignore any
+	// client-supplied value.
+	task.Metadata.Uid, task.Metadata.CreateTime, task.Metadata.DeleteTime = "", nil, nil
+	atespace := atespaceOrDefault(task.Metadata.Atespace)
+	task.Metadata.Atespace = atespace
 	taskName := task.Metadata.GetName()
 
 	// Acquire exclusive lock for this task.
@@ -194,22 +190,13 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	}
 	defer unlock()
 
-	// Check the stored record (before overlaying live actor status) so only an
-	// unfinished initial CreateTask (stored State == QUEUED with no provisioned
-	// template yet) can be retried; an already-created task whose actor happens
-	// to be resuming (ACTOR_STATE_RESUMING -> TASK_STATE_QUEUED on read) or that
-	// hit a later transient ResumeTask error is rejected without touching the actor.
-	existing, err := s.getStoredTask(ctx, atespace, taskName)
+	// A task is stored only once its actor exists, so a stored task is never
+	// left over from a failed create.
+	_, err = s.getStoredTask(ctx, atespace, taskName)
 	if err == nil {
-		if existing.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_QUEUED ||
-			existing.GetStatus().GetAteTemplate().GetName() != "" ||
-			existing.GetMetadata().GetDeleteTime() != nil ||
-			!taskSpecMatchesExisting(existing, task.GetSpec()) {
-			return nil, status.Errorf(codes.FailedPrecondition, "task %s/%s already exists and is immutable", atespace, taskName)
-		}
-		task = existing
+		return nil, status.Errorf(codes.FailedPrecondition, "task %s/%s already exists and is immutable", atespace, taskName)
 	}
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	if !errors.Is(err, store.ErrNotFound) {
 		return nil, status.Errorf(codes.Internal, "checking existing task: %v", err)
 	}
 
@@ -231,6 +218,11 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 			return nil, status.Errorf(codes.FailedPrecondition, "workspace %q in atespace %q failed setup: %s", wsName, atespace, workspace.GetStatus().GetLastSetupError())
 		}
 	}
+	// A task without a profile runs its Workspace's; there is no default
+	// image to fall back to.
+	if !apivalidation.ProfileNamesImage(task.GetSpec().GetProfile()) && !apivalidation.ProfileNamesImage(workspace.GetSpec().GetProfile()) {
+		return nil, status.Errorf(codes.InvalidArgument, "spec.profile: image or ateTemplate.name is required because workspace %q sets no spec.profile", task.GetSpec().GetWorkspace().GetName())
+	}
 	// A task gets its Gateway's rules when it is created, so the Gateway must
 	// already exist.
 	var gateway *v1alpha1.Gateway
@@ -244,46 +236,30 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 		}
 	}
 
-	effectiveProfile := controller.EffectiveProfile(workspace.GetSpec().GetProfile(), task.GetSpec().GetProfile())
-	if effectiveProfile.GetAteTemplate().GetName() != "" {
-		return nil, status.Error(codes.Unimplemented, "spec.profile.ateTemplate.name is not supported yet")
-	}
-
-	now := timestamppb.Now()
-	if task.Metadata.CreateTime == nil {
-		task.Metadata.CreateTime = now
-	}
-	if task.Metadata.Uid == "" {
-		task.Metadata.Uid = uuid.NewString()
-	}
-	task.Metadata.UpdateTime = now
 	if task.Spec == nil {
 		task.Spec = &v1alpha1.TaskSpec{}
 	}
-	if task.Spec.SessionId == "" {
-		task.Spec.SessionId = task.Metadata.Uid
-	}
-	if task.Status == nil {
-		task.Status = &v1alpha1.TaskStatus{}
-	}
-	if task.Status.Attempt == 0 {
-		task.Status.Attempt = 1
-	}
-	task.Status.Generation++
+	task.Status = &v1alpha1.TaskStatus{}
 	if len(task.Spec.Commands) > 0 {
 		task.Status.ResolvedArgv = slices.Clone(task.Spec.Commands)
 	}
-	// The task is Queued until its actor exists.
-	task.Status.State = v1alpha1.TaskState_TASK_STATE_QUEUED
-	if err := s.saveTask(ctx, task); err != nil {
-		return nil, status.Errorf(codes.Internal, "saving task: %v", err)
-	}
 
 	// New tasks start suspended.
-	if err := s.reconciler.Suspend(ctx, task, workspace, gateway); err != nil {
-		return nil, s.recordFailure(ctx, task, "provisioning", err)
+	if err := s.taskManager.Create(ctx, task, workspace, gateway); err != nil {
+		slog.Error("provisioning task on substrate failed", "atespace", atespace, "task", taskName, "error", err)
+		s.deleteFailedCreate(ctx, task)
+		return nil, substrateError(err, "provisioning task on substrate")
 	}
-	if err := s.clearStoredTaskState(ctx, task); err != nil {
+	// The task is stored, and so created, only now that its actor exists.
+	now := timestamppb.Now()
+	task.Metadata.CreateTime = now
+	task.Metadata.Uid = uuid.NewString()
+	task.Metadata.UpdateTime = now
+	if task.Spec.SessionId == "" {
+		task.Spec.SessionId = task.Metadata.Uid
+	}
+	if err := s.saveNewTask(ctx, task, workspace, gateway); err != nil {
+		s.deleteFailedCreate(ctx, task)
 		return nil, err
 	}
 
@@ -292,116 +268,105 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	return task, nil
 }
 
-// TODO: Drop these checks once pull-based runner assignment and task retries are wired.
-func firstUnimplementedTaskField(spec *v1alpha1.TaskSpec) string {
-	if spec == nil {
-		return ""
+// deleteFailedCreate removes the actor of a task whose create failed. The
+// request's context may already be done, so it does not bound the removal.
+func (s *Server) deleteFailedCreate(ctx context.Context, task *v1alpha1.Task) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := s.taskManager.DeleteTask(ctx, task); err != nil {
+		slog.Warn("could not remove the actor of a failed create", "atespace", task.GetMetadata().GetAtespace(), "task", task.GetMetadata().GetName(), "error", err)
 	}
-	if spec.GetProfile().GetAteTemplate().GetName() != "" {
-		return "spec.profile.ateTemplate.name"
-	}
-	if spec.GetRetry() != nil {
-		return "spec.retry"
-	}
-	return ""
 }
 
-// taskSpecMatchesExisting compares an incoming TaskSpec against an existing
-// Queued task's spec, accounting for session_id defaulting to metadata.uid on
-// the initial CreateTask call.
-func taskSpecMatchesExisting(existing *v1alpha1.Task, incoming *v1alpha1.TaskSpec) bool {
-	want := incoming
-	if want == nil {
-		want = &v1alpha1.TaskSpec{}
-	} else {
-		want = proto.Clone(incoming).(*v1alpha1.TaskSpec)
+// saveNewTask stores the task that CreateTask has provisioned. DeleteWorkspace
+// and DeleteGateway refuse an object that a stored task binds, so the
+// Workspace and the Gateway stay locked while the task is stored, and the
+// save fails if either was deleted since CreateTask read it.
+func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace *v1alpha1.Workspace, gateway *v1alpha1.Gateway) error {
+	atespace := task.GetMetadata().GetAtespace()
+	unlockWorkspace, err := lockBound(ctx, s, "workspace", atespace, workspace, s.store.GetWorkspace)
+	if err != nil {
+		return err
 	}
-	if want.SessionId == "" && existing.GetMetadata().GetUid() != "" {
-		want.SessionId = existing.GetMetadata().GetUid()
+	defer unlockWorkspace()
+	unlockGateway, err := lockBound(ctx, s, "gateway", atespace, gateway, s.store.GetGateway)
+	if err != nil {
+		return err
 	}
-	have := existing.GetSpec()
-	if have == nil {
-		have = &v1alpha1.TaskSpec{}
+	defer unlockGateway()
+	if err := s.saveTask(ctx, task); err != nil {
+		return status.Errorf(codes.Internal, "saving task: %v", err)
 	}
-	return proto.Equal(have, want)
+	return nil
 }
 
-func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest) (*v1alpha1.DeleteTaskResponse, error) {
+// lockBound takes the shared lock of bound, the Workspace or Gateway that a new
+// task binds, and fails if bound is no longer the stored one. A nil bound
+// needs no lock.
+func lockBound[T interface{ GetMetadata() *v1alpha1.ObjectMeta }](ctx context.Context, s *Server, kind, atespace string, bound T, get func(ctx context.Context, atespace, name string) (T, error)) (unlock func(), err error) {
+	name := bound.GetMetadata().GetName()
+	if name == "" {
+		return func() {}, nil
+	}
+	unlock, err = s.locker.RLock(ctx, kind, atespace, name)
+	if err != nil {
+		return nil, status.Errorf(codes.Aborted, "locking %s %s/%s: %v", kind, atespace, name, err)
+	}
+	live, err := get(ctx, atespace, name)
+	if err == nil && live.GetMetadata().GetUid() == bound.GetMetadata().GetUid() {
+		return unlock, nil
+	}
+	unlock()
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, status.Errorf(codes.Internal, "getting %s %q: %v", kind, name, err)
+	}
+	return nil, status.Errorf(codes.FailedPrecondition, "%s %q in atespace %q was deleted while the task was created", kind, name, atespace)
+}
+
+func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest) (*emptypb.Empty, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
-	taskName := req.Name
+	atespace := atespaceOrDefault(req.Atespace)
 
-	// Acquire exclusive lock for this task.
-	unlock, err := s.locker.Lock(ctx, "task", atespace, taskName)
+	task, unlock, err := s.lockStoredTask(ctx, atespace, req.Name)
 	if err != nil {
-		return nil, status.Errorf(codes.Aborted, "locking task %s/%s: %v", atespace, taskName, err)
+		return nil, err
 	}
 	defer unlock()
 
-	task, err := s.getTask(ctx, atespace, taskName)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, status.Errorf(codes.NotFound, "task %q not found in atespace %q", taskName, atespace)
-		}
-		return nil, status.Errorf(codes.Internal, "getting task: %v", err)
-	}
-
 	// Mark the task with delete_time while actor cleanup is in progress.
-	deleteTime := timestamppb.Now()
-	if err := s.setTaskDeleteTime(ctx, atespace, taskName, deleteTime); err != nil {
+	if task.Metadata == nil {
+		task.Metadata = &v1alpha1.ObjectMeta{Atespace: atespace, Name: req.Name}
+	}
+	task.Metadata.DeleteTime = timestamppb.Now()
+	if err := s.saveTask(ctx, task); err != nil {
 		return nil, status.Errorf(codes.Internal, "updating task delete_time: %v", err)
 	}
-	if task.Metadata == nil {
-		task.Metadata = &v1alpha1.ObjectMeta{Atespace: atespace, Name: taskName}
-	}
-	task.Metadata.DeleteTime = deleteTime
 
 	if err := s.deleteTask(ctx, task); err != nil {
 		return nil, err
 	}
-	return &v1alpha1.DeleteTaskResponse{}, nil
+	return &emptypb.Empty{}, nil
 }
 
 func (s *Server) SuspendTask(ctx context.Context, req *v1alpha1.SuspendTaskRequest) (*v1alpha1.Task, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
-	taskName := req.Name
+	atespace := atespaceOrDefault(req.Atespace)
 
-	// Acquire exclusive lock for this task.
-	unlock, err := s.locker.Lock(ctx, "task", atespace, taskName)
+	task, unlock, err := s.lockStoredTask(ctx, atespace, req.Name)
 	if err != nil {
-		return nil, status.Errorf(codes.Aborted, "locking task %s/%s: %v", atespace, taskName, err)
+		return nil, err
 	}
 	defer unlock()
 
-	task, err := s.getTask(ctx, atespace, taskName)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, status.Errorf(codes.NotFound, "task %q not found in atespace %q", taskName, atespace)
-		}
-		return nil, status.Errorf(codes.Internal, "getting task: %v", err)
-	}
 	if task.Status == nil {
 		task.Status = &v1alpha1.TaskStatus{}
 	}
-
-	if err := s.reconciler.Suspend(ctx, task, s.fetchWorkspace(ctx, atespace, task), s.fetchGateway(ctx, atespace, task)); err != nil {
-		// Store nothing: the actor keeps its state on Substrate, and a stored
-		// Queued or Failed would hide it.
-		if substrate.IsTransientError(err) {
-			return nil, status.Errorf(codes.Unavailable, "suspending task on substrate: %v", err)
-		}
-		return nil, status.Errorf(codes.Internal, "suspending task on substrate: %v", err)
+	if err := s.taskManager.Suspend(ctx, task); err != nil {
+		return nil, substrateError(err, "suspending task on substrate")
 	}
 	if err := s.clearStoredTaskState(ctx, task); err != nil {
 		return nil, err
@@ -416,32 +381,25 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
-	taskName := req.Name
+	atespace := atespaceOrDefault(req.Atespace)
 
-	// Acquire exclusive lock for this task.
-	unlock, err := s.locker.Lock(ctx, "task", atespace, taskName)
+	task, unlock, err := s.lockStoredTask(ctx, atespace, req.Name)
 	if err != nil {
-		return nil, status.Errorf(codes.Aborted, "locking task %s/%s: %v", atespace, taskName, err)
+		return nil, err
 	}
 	defer unlock()
 
-	task, err := s.getTask(ctx, atespace, taskName)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, status.Errorf(codes.NotFound, "task %q not found in atespace %q", taskName, atespace)
-		}
-		return nil, status.Errorf(codes.Internal, "getting task: %v", err)
-	}
 	if task.Status == nil {
 		task.Status = &v1alpha1.TaskStatus{}
 	}
 
-	if err := s.reconciler.Resume(ctx, task, s.fetchWorkspace(ctx, atespace, task), s.fetchGateway(ctx, atespace, task)); err != nil {
-		return nil, s.recordFailure(ctx, task, "resuming", err)
+	ws, err := s.fetchWorkspace(ctx, atespace, task)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.taskManager.Resume(ctx, task, ws); err != nil {
+		slog.Error("resuming task on substrate failed", "atespace", atespace, "task", req.Name, "error", err)
+		return nil, substrateError(err, "resuming task on substrate")
 	}
 	if err := s.clearStoredTaskState(ctx, task); err != nil {
 		return nil, err
@@ -453,60 +411,58 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 }
 
 // clearStoredTaskState transitions task back to actor-derived status after a
-// Substrate reconcile (CreateTask, SuspendTask, or ResumeTask) succeeds:
-//   - Clears metadata.delete_time in the store and in memory if set by an
-//     earlier failed DeleteTask, canceling that pending deletion.
-//   - Resets status.state to UNSPECIFIED and clears status.status_detail so
-//     subsequent reads derive the task's state from its live Substrate actor
-//     rather than keeping a stored Queued or Failed state.
-//   - Increments status.generation and persists the updated status via
-//     updateTask, returning a gRPC Internal status error if any store write
-//     fails.
+// Substrate reconcile (SuspendTask or ResumeTask) succeeds:
+//   - Clears metadata.delete_time if set by an earlier failed DeleteTask,
+//     canceling that pending deletion.
+//   - Persists the updated task or status, returning a gRPC Internal status
+//     error if the store write fails.
 func (s *Server) clearStoredTaskState(ctx context.Context, task *v1alpha1.Task) error {
-	atespace := task.GetMetadata().GetAtespace()
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
-	taskName := task.GetMetadata().GetName()
+	atespace, taskName := task.GetMetadata().GetAtespace(), task.GetMetadata().GetName()
+	task.Status = storedStatus(task.Status)
 	if task.GetMetadata().GetDeleteTime() != nil {
-		if err := s.setTaskDeleteTime(ctx, atespace, taskName, nil); err != nil {
+		task.Metadata.DeleteTime = nil
+		if err := s.saveTask(ctx, task); err != nil {
 			return status.Errorf(codes.Internal, "clearing task delete_time: %v", err)
 		}
-		task.Metadata.DeleteTime = nil
+		return nil
 	}
-	if task.Status == nil {
-		task.Status = &v1alpha1.TaskStatus{}
-	}
-	task.Status.State = v1alpha1.TaskState_TASK_STATE_UNSPECIFIED
-	task.Status.StatusDetail = nil
-	task.Status.Generation++
 	if err := s.updateTask(ctx, atespace, taskName, task.Status); err != nil {
 		return status.Errorf(codes.Internal, "updating task status: %v", err)
 	}
 	return nil
 }
 
-// recordFailure stores the status of a task that could not be provisioned or
-// resumed: state Queued if err is a transient Substrate error, which a retry
-// may fix, and Failed otherwise. It returns the gRPC error for action.
-func (s *Server) recordFailure(ctx context.Context, task *v1alpha1.Task, action string, err error) error {
-	atespace, name := task.GetMetadata().GetAtespace(), task.GetMetadata().GetName()
-	slog.Error(action+" task on substrate failed", "atespace", atespace, "task", name, "error", err)
-	code, state := codes.Internal, v1alpha1.TaskState_TASK_STATE_FAILED
-	var detail *v1alpha1.TaskStatusDetail
-	if substrate.IsTransientError(err) {
-		code, state = codes.Unavailable, v1alpha1.TaskState_TASK_STATE_QUEUED
-	} else {
-		detail = &v1alpha1.TaskStatusDetail{
-			Reason: v1alpha1.TaskStatusReason_TASK_STATUS_REASON_PROVISIONING_FAILED,
-			Detail: err.Error(),
-		}
+// substrateError returns err from Substrate as a gRPC status error prefixed
+// with msg: FailedPrecondition if the task's actor no longer exists,
+// Unavailable if a retry may fix it (substrate.IsTransientError), and Internal
+// otherwise.
+func substrateError(err error, msg string) error {
+	code := codes.Internal
+	switch {
+	case errors.Is(err, controller.ErrActorNotFound):
+		code = codes.FailedPrecondition
+	case substrate.IsTransientError(err):
+		code = codes.Unavailable
 	}
-	task.Status.State = state
-	task.Status.StatusDetail = detail
-	task.Status.Generation++
-	_ = s.updateTask(ctx, atespace, name, task.Status)
-	return status.Errorf(code, "%s task on substrate: %v", action, err)
+	return status.Errorf(code, "%s: %v", msg, err)
+}
+
+// lockStoredTask takes the task's exclusive lock and loads its stored record.
+// The caller must call unlock when err is nil. err is a gRPC status error.
+func (s *Server) lockStoredTask(ctx context.Context, atespace, name string) (task *v1alpha1.Task, unlock func(), err error) {
+	unlock, err = s.locker.Lock(ctx, "task", atespace, name)
+	if err != nil {
+		return nil, nil, status.Errorf(codes.Aborted, "locking task %s/%s: %v", atespace, name, err)
+	}
+	task, err = s.getStoredTask(ctx, atespace, name)
+	if err != nil {
+		unlock()
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil, status.Errorf(codes.NotFound, "task %q not found in atespace %q", name, atespace)
+		}
+		return nil, nil, status.Errorf(codes.Internal, "getting task: %v", err)
+	}
+	return task, unlock, nil
 }
 
 // Task storage and Substrate.
@@ -559,6 +515,25 @@ func (s *Server) listTasks(ctx context.Context, atespace string, limit, offset i
 	return tasks, nil
 }
 
+// findTask returns the name of a task in atespace whose spec match accepts, or
+// "" when there is none.
+func (s *Server) findTask(ctx context.Context, atespace string, match func(*v1alpha1.TaskSpec) bool) (string, error) {
+	for offset := int64(0); ; offset += maxPageSize {
+		tasks, err := s.store.ListTasks(ctx, atespace, maxPageSize, offset)
+		if err != nil {
+			return "", status.Errorf(codes.Internal, "listing tasks: %v", err)
+		}
+		for _, t := range tasks {
+			if match(t.GetSpec()) {
+				return t.GetMetadata().GetName(), nil
+			}
+		}
+		if len(tasks) < maxPageSize {
+			return "", nil
+		}
+	}
+}
+
 // saveTask stores task without its Substrate-owned status. task is not modified.
 func (s *Server) saveTask(ctx context.Context, task *v1alpha1.Task) error {
 	stored := proto.Clone(task).(*v1alpha1.Task)
@@ -572,9 +547,26 @@ func (s *Server) updateTask(ctx context.Context, atespace, name string, st *v1al
 	return s.store.UpdateTaskStatus(ctx, atespace, name, storedStatus(st))
 }
 
-// setTaskDeleteTime sets or clears metadata.delete_time on a task record.
-func (s *Server) setTaskDeleteTime(ctx context.Context, atespace, name string, deleteTime *timestamppb.Timestamp) error {
-	return s.store.SetTaskDeleteTime(ctx, atespace, name, deleteTime)
+// storedStatus returns the part of a task's status that AX owns and stores. The
+// actor name, actor UID, state, and Ready condition, which follow from the
+// actor's live state on Agent Substrate, are dropped. st is not modified; a nil
+// st returns an empty non-nil TaskStatus.
+func storedStatus(st *v1alpha1.TaskStatus) *v1alpha1.TaskStatus {
+	out := &v1alpha1.TaskStatus{}
+	if st != nil {
+		out = proto.Clone(st).(*v1alpha1.TaskStatus)
+	}
+	out.Actor = ""
+	out.ActorUid = ""
+	out.State = v1alpha1.TaskState_TASK_STATE_UNSPECIFIED
+	conds := out.Conditions[:0]
+	for _, c := range out.Conditions {
+		if c.GetType() != v1alpha1.ConditionReady {
+			conds = append(conds, c)
+		}
+	}
+	out.Conditions = conds
+	return out
 }
 
 // deleteTask removes a task's actor and templates from Substrate, then its
@@ -582,7 +574,7 @@ func (s *Server) setTaskDeleteTime(ctx context.Context, atespace, name string, d
 func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
 	atespace := task.GetMetadata().GetAtespace()
 	name := task.GetMetadata().GetName()
-	if err := s.reconciler.DeleteTask(ctx, task); err != nil {
+	if err := s.taskManager.DeleteTask(ctx, task); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return status.Error(codes.Canceled, err.Error())
 		}
@@ -610,10 +602,9 @@ func (s *Server) applyActor(ctx context.Context, task *v1alpha1.Task) {
 }
 
 // setActorStatus overlays the actor's state on the task's status: actor name,
-// actorUID, and, unless the state is one of AX's own or deletion is in progress,
-// the state and Ready condition. actor is nil when the task has no actor; err is
-// set when the actor could not be looked up, in which case Ready is reported as
-// Unknown.
+// actorUID, state, and, unless deletion is in progress, the Ready condition.
+// actor is nil when the task has no actor; err is set when the actor could not
+// be looked up, in which case the state and Ready condition are left empty.
 func setActorStatus(task *v1alpha1.Task, actor *ateapipb.Actor, err error) {
 	if task.Status == nil {
 		task.Status = &v1alpha1.TaskStatus{}
@@ -630,32 +621,22 @@ func setActorStatus(task *v1alpha1.Task, actor *ateapipb.Actor, err error) {
 			setReady(task, "False", v1alpha1.ReasonTerminating, "Task is being deleted")
 			return
 		}
-		if !v1alpha1.IsAXTaskState(st.State) {
-			st.State = v1alpha1.TaskState_TASK_STATE_UNSPECIFIED
-			setReady(task, "Unknown", v1alpha1.ReasonSubstrateUnavailable, err.Error())
-		}
+		st.State = v1alpha1.TaskState_TASK_STATE_UNSPECIFIED
 	case actor == nil:
 		if terminating {
 			setReady(task, "False", v1alpha1.ReasonTerminating, "Task is being deleted")
 			return
 		}
-		// A task that finished provisioning always has an actor, so a missing one
-		// was removed outside AX.
-		if !v1alpha1.IsAXTaskState(st.State) {
-			st.State = v1alpha1.TaskState_TASK_STATE_FAILED
-			setReady(task, "False", v1alpha1.ReasonActorNotFound, "The task's actor no longer exists on Substrate")
-		}
+		// A task is stored only once its actor exists, so a missing actor was
+		// removed outside AX.
+		st.State = v1alpha1.TaskState_TASK_STATE_UNSPECIFIED
+		setReady(task, "False", v1alpha1.ReasonActorNotFound, "The task's actor no longer exists on Substrate")
 	default:
 		st.Actor = actor.GetMetadata().GetName()
 		st.ActorUid = actor.GetMetadata().GetUid()
 		if terminating {
-			if !v1alpha1.IsAXTaskState(st.State) {
-				st.State, _ = actorTaskState(actor.GetStatus().GetState())
-			}
+			st.State, _ = actorTaskState(actor.GetStatus().GetState())
 			setReady(task, "False", v1alpha1.ReasonTerminating, "Task is being deleted")
-			return
-		}
-		if v1alpha1.IsAXTaskState(st.State) {
 			return
 		}
 		actorState := actor.GetStatus().GetState()
@@ -675,32 +656,29 @@ func setActorStatus(task *v1alpha1.Task, actor *ateapipb.Actor, err error) {
 			if message == "" {
 				message = "Actor is " + strings.ToLower(strings.TrimPrefix(actorState.String(), "ACTOR_STATE_"))
 			}
-			if actorState == ateapipb.ActorState_ACTOR_STATE_CRASHED && st.StatusDetail == nil {
-				st.StatusDetail = &v1alpha1.TaskStatusDetail{
-					Reason: v1alpha1.TaskStatusReason_TASK_STATUS_REASON_SANDBOX_CRASHED,
-					Detail: message,
-				}
-			}
 			setReady(task, "False", readyReason, message)
 		}
 	}
 }
 
-// actorTaskState maps an actor's state to the task's TaskState and Ready condition reason.
+// actorTaskState maps an actor's state to the task's TaskState, which has the
+// same name, and the Ready condition reason.
 func actorTaskState(state ateapipb.ActorState) (v1alpha1.TaskState, string) {
 	switch state {
 	case ateapipb.ActorState_ACTOR_STATE_RUNNING:
-		return v1alpha1.TaskState_TASK_STATE_WORKING, v1alpha1.ReasonTaskRunning
-	case ateapipb.ActorState_ACTOR_STATE_RESUMING, ateapipb.ActorState_ACTOR_STATE_REVERTING:
-		return v1alpha1.TaskState_TASK_STATE_QUEUED, v1alpha1.ReasonResuming
+		return v1alpha1.TaskState_TASK_STATE_RUNNING, v1alpha1.ReasonTaskRunning
+	case ateapipb.ActorState_ACTOR_STATE_RESUMING:
+		return v1alpha1.TaskState_TASK_STATE_RESUMING, v1alpha1.ReasonResuming
+	case ateapipb.ActorState_ACTOR_STATE_REVERTING:
+		return v1alpha1.TaskState_TASK_STATE_REVERTING, v1alpha1.ReasonResuming
 	case ateapipb.ActorState_ACTOR_STATE_SUSPENDING:
 		return v1alpha1.TaskState_TASK_STATE_SUSPENDING, v1alpha1.ReasonSuspending
 	case ateapipb.ActorState_ACTOR_STATE_SUSPENDED:
 		return v1alpha1.TaskState_TASK_STATE_SUSPENDED, v1alpha1.ReasonSuspended
 	case ateapipb.ActorState_ACTOR_STATE_CRASHED:
-		return v1alpha1.TaskState_TASK_STATE_FAILED, v1alpha1.ReasonFailed
+		return v1alpha1.TaskState_TASK_STATE_CRASHED, v1alpha1.ReasonSandboxCrashed
 	case ateapipb.ActorState_ACTOR_STATE_DELETING:
-		return v1alpha1.TaskState_TASK_STATE_UNSPECIFIED, v1alpha1.ReasonTerminating
+		return v1alpha1.TaskState_TASK_STATE_DELETING, v1alpha1.ReasonTerminating
 	default:
 		return v1alpha1.TaskState_TASK_STATE_UNSPECIFIED, v1alpha1.ReasonUnknown
 	}
@@ -739,37 +717,21 @@ func setReady(task *v1alpha1.Task, condStatus, reason, message string) {
 	})
 }
 
-// storedStatus returns the part of a task's status that AX owns and stores.
-func storedStatus(st *v1alpha1.TaskStatus) *v1alpha1.TaskStatus {
-	return store.StoredStatus(st)
-}
-
 // fetchWorkspace loads the Workspace the task binds, or nil when the task
 // binds none or the Workspace does not exist.
-func (s *Server) fetchWorkspace(ctx context.Context, atespace string, task *v1alpha1.Task) *v1alpha1.Workspace {
+func (s *Server) fetchWorkspace(ctx context.Context, atespace string, task *v1alpha1.Task) (*v1alpha1.Workspace, error) {
 	name := task.GetSpec().GetWorkspace().GetName()
 	if name == "" {
-		return nil
+		return nil, nil
 	}
 	ws, err := s.store.GetWorkspace(ctx, atespace, name)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, status.Errorf(codes.Internal, "getting workspace %q: %v", name, err)
 	}
-	return ws
-}
-
-// fetchGateway loads the Gateway the task binds, or nil when the task binds
-// none or the Gateway cannot be loaded.
-func (s *Server) fetchGateway(ctx context.Context, atespace string, task *v1alpha1.Task) *v1alpha1.Gateway {
-	name := task.GetSpec().GetGateway().GetName()
-	if name == "" {
-		return nil
-	}
-	gw, err := s.store.GetGateway(ctx, atespace, name)
-	if err != nil {
-		return nil
-	}
-	return gw
+	return ws, nil
 }
 
 // --- Models ---
@@ -778,10 +740,7 @@ func (s *Server) GetModel(ctx context.Context, req *v1alpha1.GetModelRequest) (*
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
+	atespace := atespaceOrDefault(req.Atespace)
 	model, err := s.store.GetModel(ctx, atespace, req.Name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -793,95 +752,135 @@ func (s *Server) GetModel(ctx context.Context, req *v1alpha1.GetModelRequest) (*
 }
 
 func (s *Server) ListModels(ctx context.Context, req *v1alpha1.ListModelsRequest) (*v1alpha1.ListModelsResponse, error) {
-	atespace := ""
-	if req != nil {
-		atespace = req.Atespace
+	if errs := apivalidation.ValidateListModelsRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
+	}
+	atespace := req.GetAtespace()
+	offset, size, err := pageStart(atespace, req.GetPageSize(), req.GetPageToken())
+	if err != nil {
+		return nil, err
 	}
 	models, err := s.store.ListModels(ctx, atespace)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing models: %v", err)
 	}
-	return &v1alpha1.ListModelsResponse{Models: models}, nil
+	// The store returns every model; the page starts at offset.
+	models, next := pageOf(models[min(offset, int64(len(models))):], atespace, offset, size)
+	return &v1alpha1.ListModelsResponse{Models: models, NextPageToken: next}, nil
 }
 
 func (s *Server) UpdateModel(ctx context.Context, req *v1alpha1.UpdateModelRequest) (*v1alpha1.Model, error) {
-	if req == nil || req.Model == nil {
+	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "model required")
 	}
-	if err := apivalidation.ValidateModel(req.Model); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+	// Validate the request, including the object within it.
+	if errs := apivalidation.ValidateUpdateModelRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
 	}
-	req.Model.Metadata = defaultMetadata(req.Model.Metadata, func(atespace, name string) *v1alpha1.ObjectMeta {
-		existing, err := s.store.GetModel(ctx, atespace, name)
-		if err != nil {
-			return nil
-		}
-		return existing.GetMetadata()
-	})
-
-	atespace := req.Model.Metadata.Atespace
-	modelName := req.Model.Metadata.Name
-
-	// Acquire exclusive lock for this model.
-	unlock, err := s.locker.Lock(ctx, "model", atespace, modelName)
-	if err != nil {
-		return nil, status.Errorf(codes.Aborted, "locking model %s/%s: %v", atespace, modelName, err)
+	atespace := atespaceOrDefault(req.Model.GetMetadata().GetAtespace())
+	existing, err := s.store.GetModel(ctx, atespace, req.Model.GetMetadata().GetName())
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, status.Errorf(codes.Internal, "getting model: %v", err)
 	}
-	defer unlock()
+	req.Model.Metadata = defaultMetadata(req.Model.Metadata, existing.GetMetadata())
 
+	// A Model has no Substrate side effects to serialize, so it is not locked.
 	if err := s.store.SaveModel(ctx, req.Model); err != nil {
 		return nil, status.Errorf(codes.Internal, "saving model: %v", err)
 	}
 	return req.Model, nil
 }
 
-func (s *Server) DeleteModel(ctx context.Context, req *v1alpha1.DeleteModelRequest) (*v1alpha1.DeleteModelResponse, error) {
+func (s *Server) DeleteModel(ctx context.Context, req *v1alpha1.DeleteModelRequest) (*emptypb.Empty, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	atespace := req.Atespace
-	if atespace == "" {
-		atespace = v1alpha1.DefaultAtespace
-	}
+	atespace := atespaceOrDefault(req.Atespace)
 	modelName := req.Name
 
-	// Acquire exclusive lock for this model.
-	unlock, err := s.locker.Lock(ctx, "model", atespace, modelName)
-	if err != nil {
-		return nil, status.Errorf(codes.Aborted, "locking model %s/%s: %v", atespace, modelName, err)
-	}
-	defer unlock()
-
 	if err := s.store.DeleteModel(ctx, atespace, modelName); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "model %q not found in atespace %q", modelName, atespace)
+		}
 		return nil, status.Errorf(codes.Internal, "deleting model: %v", err)
 	}
-	return &v1alpha1.DeleteModelResponse{}, nil
+	return &emptypb.Empty{}, nil
 }
 
-func defaultMetadata(meta *v1alpha1.ObjectMeta, existing func(atespace, name string) *v1alpha1.ObjectMeta) *v1alpha1.ObjectMeta {
+// defaultMetadata fills in the server-assigned fields of meta for a resource
+// whose stored metadata is prev, or nil if it is new.
+func defaultMetadata(meta, prev *v1alpha1.ObjectMeta) *v1alpha1.ObjectMeta {
 	if meta == nil {
 		meta = &v1alpha1.ObjectMeta{}
 	}
-	if meta.Atespace == "" {
-		meta.Atespace = v1alpha1.DefaultAtespace
-	}
-	var prev *v1alpha1.ObjectMeta
-	if existing != nil {
-		prev = existing(meta.Atespace, meta.Name)
-	}
-	// metadata.uid is server-assigned; always ignore any client-supplied value,
-	// preserving prev.Uid on updates and generating a fresh UUID on creates.
+	meta.Atespace = atespaceOrDefault(meta.Atespace)
+	// metadata.uid and the timestamps are server-assigned; always ignore any
+	// client-supplied value, preserving prev's uid and createTime on updates
+	// and assigning fresh ones on creates.
 	if prev.GetUid() != "" {
 		meta.Uid = prev.GetUid()
 	} else {
 		meta.Uid = uuid.NewString()
 	}
-	if meta.CreateTime == nil {
-		if prev.GetCreateTime() != nil {
-			meta.CreateTime = prev.GetCreateTime()
-		} else {
-			meta.CreateTime = timestamppb.Now()
-		}
+	now := timestamppb.Now()
+	if prev.GetCreateTime() != nil {
+		meta.CreateTime = prev.GetCreateTime()
+	} else {
+		meta.CreateTime = now
 	}
+	meta.UpdateTime, meta.DeleteTime = now, nil
 	return meta
+}
+
+// atespaceOrDefault returns atespace, or v1alpha1.DefaultAtespace if it is
+// empty.
+func atespaceOrDefault(atespace string) string {
+	if atespace == "" {
+		return v1alpha1.DefaultAtespace
+	}
+	return atespace
+}
+
+// List pagination.
+//
+// The stores page by offset, so a page token carries the offset its page
+// starts at and the atespace it was issued for.
+
+const (
+	defaultPageSize = 50
+	maxPageSize     = 1000
+)
+
+type pageToken struct {
+	Atespace string `json:"atespace"`
+	Offset   int64  `json:"offset"`
+}
+
+// pageStart returns the offset and size of the page a List request asks for.
+// An unset page size is defaultPageSize, and one above maxPageSize is coerced
+// down to it.
+func pageStart(atespace string, pageSize int32, token string) (offset, size int64, err error) {
+	size = min(int64(pageSize), maxPageSize)
+	if size == 0 {
+		size = defaultPageSize
+	}
+	if token == "" {
+		return 0, size, nil
+	}
+	var t pageToken
+	err = json.NewDecoder(base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(token))).Decode(&t)
+	if err != nil || t.Atespace != atespace || t.Offset < 0 {
+		return 0, 0, status.Error(codes.InvalidArgument, "invalid page_token")
+	}
+	return t.Offset, size, nil
+}
+
+// pageOf returns the first size of items, which start at offset, and the token
+// of the page after them if there is one.
+func pageOf[T any](items []T, atespace string, offset, size int64) ([]T, string) {
+	if int64(len(items)) <= size {
+		return items, ""
+	}
+	data, _ := json.Marshal(pageToken{Atespace: atespace, Offset: offset + size})
+	return items[:size], base64.RawURLEncoding.EncodeToString(data)
 }

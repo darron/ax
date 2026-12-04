@@ -37,11 +37,12 @@ const (
 )
 
 type Model struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ApiVersion    string                 `protobuf:"bytes,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
-	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
-	Metadata      *ObjectMeta            `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	Spec          *ModelSpec             `protobuf:"bytes,4,opt,name=spec,proto3" json:"spec,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	ApiVersion string                 `protobuf:"bytes,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
+	Kind       string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	// +k8s:required
+	Metadata      *ObjectMeta `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Spec          *ModelSpec  `protobuf:"bytes,4,opt,name=spec,proto3" json:"spec,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -280,8 +281,17 @@ func (x *GetModelRequest) GetName() string {
 }
 
 type ListModelsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Atespace      string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Atespace string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	// Maximum number of models to return; the server may return fewer. If unset,
+	// at most 50 are returned. Values above 1000 are coerced to 1000.
+	//
+	// +k8s:optional
+	// +k8s:minimum=1
+	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// Page token from a previous ListModels response. Leave empty for the first
+	// page.
+	PageToken     string `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -323,9 +333,25 @@ func (x *ListModelsRequest) GetAtespace() string {
 	return ""
 }
 
+func (x *ListModelsRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListModelsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
 type ListModelsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Models        []*Model               `protobuf:"bytes,1,rep,name=models,proto3" json:"models,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Models []*Model               `protobuf:"bytes,1,rep,name=models,proto3" json:"models,omitempty"`
+	// Token for the next page. Empty if this is the last page.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -367,9 +393,17 @@ func (x *ListModelsResponse) GetModels() []*Model {
 	return nil
 }
 
+func (x *ListModelsResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
 type UpdateModelRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Model         *Model                 `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	Model         *Model `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -463,42 +497,6 @@ func (x *DeleteModelRequest) GetName() string {
 	return ""
 }
 
-type DeleteModelResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *DeleteModelResponse) Reset() {
-	*x = DeleteModelResponse{}
-	mi := &file_pkg_apis_v1alpha1_model_proto_msgTypes[8]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DeleteModelResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DeleteModelResponse) ProtoMessage() {}
-
-func (x *DeleteModelResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_model_proto_msgTypes[8]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DeleteModelResponse.ProtoReflect.Descriptor instead.
-func (*DeleteModelResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_model_proto_rawDescGZIP(), []int{8}
-}
-
 var File_pkg_apis_v1alpha1_model_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_model_proto_rawDesc = "" +
@@ -523,17 +521,20 @@ const file_pkg_apis_v1alpha1_model_proto_rawDesc = "" +
 	"\x03key\x18\x02 \x01(\tR\x03key\"A\n" +
 	"\x0fGetModelRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"/\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"k\n" +
 	"\x11ListModelsRequest\x12\x1a\n" +
-	"\batespace\x18\x01 \x01(\tR\batespace\"@\n" +
+	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x03 \x01(\tR\tpageToken\"h\n" +
 	"\x12ListModelsResponse\x12*\n" +
-	"\x06models\x18\x01 \x03(\v2\x12.ax.v1alpha1.ModelR\x06models\">\n" +
+	"\x06models\x18\x01 \x03(\v2\x12.ax.v1alpha1.ModelR\x06models\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\">\n" +
 	"\x12UpdateModelRequest\x12(\n" +
 	"\x05model\x18\x01 \x01(\v2\x12.ax.v1alpha1.ModelR\x05model\"D\n" +
 	"\x12DeleteModelRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x15\n" +
-	"\x13DeleteModelResponseB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\x04name\x18\x02 \x01(\tR\x04nameB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var (
 	file_pkg_apis_v1alpha1_model_proto_rawDescOnce sync.Once
@@ -547,32 +548,31 @@ func file_pkg_apis_v1alpha1_model_proto_rawDescGZIP() []byte {
 	return file_pkg_apis_v1alpha1_model_proto_rawDescData
 }
 
-var file_pkg_apis_v1alpha1_model_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_pkg_apis_v1alpha1_model_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_pkg_apis_v1alpha1_model_proto_goTypes = []any{
-	(*Model)(nil),               // 0: ax.v1alpha1.Model
-	(*ModelSpec)(nil),           // 1: ax.v1alpha1.ModelSpec
-	(*SecretKeyRef)(nil),        // 2: ax.v1alpha1.SecretKeyRef
-	(*GetModelRequest)(nil),     // 3: ax.v1alpha1.GetModelRequest
-	(*ListModelsRequest)(nil),   // 4: ax.v1alpha1.ListModelsRequest
-	(*ListModelsResponse)(nil),  // 5: ax.v1alpha1.ListModelsResponse
-	(*UpdateModelRequest)(nil),  // 6: ax.v1alpha1.UpdateModelRequest
-	(*DeleteModelRequest)(nil),  // 7: ax.v1alpha1.DeleteModelRequest
-	(*DeleteModelResponse)(nil), // 8: ax.v1alpha1.DeleteModelResponse
-	(*ObjectMeta)(nil),          // 9: ax.v1alpha1.ObjectMeta
-	(*structpb.Struct)(nil),     // 10: google.protobuf.Struct
+	(*Model)(nil),              // 0: ax.v1alpha1.Model
+	(*ModelSpec)(nil),          // 1: ax.v1alpha1.ModelSpec
+	(*SecretKeyRef)(nil),       // 2: ax.v1alpha1.SecretKeyRef
+	(*GetModelRequest)(nil),    // 3: ax.v1alpha1.GetModelRequest
+	(*ListModelsRequest)(nil),  // 4: ax.v1alpha1.ListModelsRequest
+	(*ListModelsResponse)(nil), // 5: ax.v1alpha1.ListModelsResponse
+	(*UpdateModelRequest)(nil), // 6: ax.v1alpha1.UpdateModelRequest
+	(*DeleteModelRequest)(nil), // 7: ax.v1alpha1.DeleteModelRequest
+	(*ObjectMeta)(nil),         // 8: ax.v1alpha1.ObjectMeta
+	(*structpb.Struct)(nil),    // 9: google.protobuf.Struct
 }
 var file_pkg_apis_v1alpha1_model_proto_depIdxs = []int32{
-	9,  // 0: ax.v1alpha1.Model.metadata:type_name -> ax.v1alpha1.ObjectMeta
-	1,  // 1: ax.v1alpha1.Model.spec:type_name -> ax.v1alpha1.ModelSpec
-	2,  // 2: ax.v1alpha1.ModelSpec.secret_key:type_name -> ax.v1alpha1.SecretKeyRef
-	10, // 3: ax.v1alpha1.ModelSpec.parameters:type_name -> google.protobuf.Struct
-	0,  // 4: ax.v1alpha1.ListModelsResponse.models:type_name -> ax.v1alpha1.Model
-	0,  // 5: ax.v1alpha1.UpdateModelRequest.model:type_name -> ax.v1alpha1.Model
-	6,  // [6:6] is the sub-list for method output_type
-	6,  // [6:6] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	8, // 0: ax.v1alpha1.Model.metadata:type_name -> ax.v1alpha1.ObjectMeta
+	1, // 1: ax.v1alpha1.Model.spec:type_name -> ax.v1alpha1.ModelSpec
+	2, // 2: ax.v1alpha1.ModelSpec.secret_key:type_name -> ax.v1alpha1.SecretKeyRef
+	9, // 3: ax.v1alpha1.ModelSpec.parameters:type_name -> google.protobuf.Struct
+	0, // 4: ax.v1alpha1.ListModelsResponse.models:type_name -> ax.v1alpha1.Model
+	0, // 5: ax.v1alpha1.UpdateModelRequest.model:type_name -> ax.v1alpha1.Model
+	6, // [6:6] is the sub-list for method output_type
+	6, // [6:6] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_pkg_apis_v1alpha1_model_proto_init() }
@@ -587,7 +587,7 @@ func file_pkg_apis_v1alpha1_model_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_apis_v1alpha1_model_proto_rawDesc), len(file_pkg_apis_v1alpha1_model_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

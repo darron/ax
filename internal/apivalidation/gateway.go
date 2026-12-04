@@ -15,65 +15,79 @@
 package apivalidation
 
 import (
-	"fmt"
+	"context"
 	"net/netip"
 	"strings"
 
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"k8s.io/apimachinery/pkg/api/operation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
-// ValidateGateway reports the first problem with a gateway that would make it
-// unusable. It is called by the API server before saving. Agent Substrate
-// checks the rest of each egress rule later, when a task that binds the
-// gateway is created.
+func ValidateCreateGatewayRequest(ctx context.Context, req *v1alpha1.CreateGatewayRequest) field.ErrorList {
+	// Call the generated validation.
+	op := operation.Operation{Type: operation.Create}
+	return Validate_CreateGatewayRequest(ctx, op, nil, req, nil)
+}
+
+func ValidateListGatewaysRequest(ctx context.Context, req *v1alpha1.ListGatewaysRequest) field.ErrorList {
+	// Call the generated validation.
+	op := operation.Operation{Type: operation.Create}
+	return Validate_ListGatewaysRequest(ctx, op, nil, req, nil)
+}
+
+func ValidateUpdateGatewayRequest(ctx context.Context, req *v1alpha1.UpdateGatewayRequest) field.ErrorList {
+	// Call the generated validation.
+	// We model this as a create rather than an update because updates assume
+	// the existence of a "current" value, which we do not have. This is
+	// validating the request itself.
+	op := operation.Operation{Type: operation.Create}
+	return Validate_UpdateGatewayRequest(ctx, op, nil, req, nil)
+}
+
+// ValidateCustom_GatewaySpec_Egress rejects the egress rules that AX does not
+// allow. Agent Substrate checks the rest of each rule later, when a task that
+// binds the gateway is created.
 //
 // TODO: Validate everything that Substrate validates.
-func ValidateGateway(g *v1alpha1.Gateway) error {
-	if err := ValidateObjectMeta(g.GetMetadata()); err != nil {
-		return err
-	}
-	for i, rule := range g.GetSpec().GetEgress() {
-		kind, hostnames, effects, ports := egressRuleFields(rule)
+func ValidateCustom_GatewaySpec_Egress(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []*ateapipb.EgressRule) field.ErrorList {
+	var errs field.ErrorList
+	for i, rule := range value {
+		kind, hostnames, ports := egressRuleFields(rule)
 		// A rule kind added by a newer Substrate would skip the checks below.
 		if kind == "" {
-			return fmt.Errorf("spec.egress[%d]: exactly one of http, https, or tlsPassthrough is required", i)
+			errs = append(errs, field.Invalid(fldPath.Index(i), field.OmitValueType{}, "must specify exactly one of: http, https, tls_passthrough"))
+			continue
 		}
-		field := fmt.Sprintf("spec.egress[%d].%s", i, kind)
-		credential := len(effects.GetReplaceHeaders()) > 0
-		if credential && kind == "http" {
-			return fmt.Errorf("%s.effects.replaceHeaders: not allowed on an http rule: the credential would be sent in cleartext", field)
-		}
+		rulePath := fldPath.Index(i).Child(kind)
 		for j, name := range hostnames {
 			if reason := deniedEgressHostname(name); reason != "" {
-				return fmt.Errorf("%s.hostnames[%d]: %q is not allowed: %s", field, j, name, reason)
-			}
-			if credential && strings.HasPrefix(name, "*.") {
-				return fmt.Errorf("%s.effects.replaceHeaders: not allowed with wildcard hostname %q: name each host that gets the credential", field, name)
+				errs = append(errs, field.Invalid(rulePath.Child("hostnames").Index(j), name, reason))
 			}
 		}
 		// Unlike http and https, passthrough has no default port.
-		if kind == "tlsPassthrough" && ports.GetAll() == nil && len(ports.GetNumbers()) == 0 {
-			return fmt.Errorf("%s.ports: required, set numbers or all", field)
+		if kind == "tls_passthrough" && ports.GetAll() == nil && len(ports.GetNumbers()) == 0 {
+			errs = append(errs, field.Required(rulePath.Child("ports"), "set numbers or all"))
 		}
 	}
-	return nil
+	return errs
 }
 
-// egressRuleFields returns the kind of rule that is set, named as in a
-// manifest, and the fields the checks read. kind is empty unless the rule sets
-// exactly one kind.
-func egressRuleFields(rule *ateapipb.EgressRule) (kind string, hostnames []string, effects *ateapipb.HttpRuleEffects, ports *ateapipb.Ports) {
+// egressRuleFields returns the kind of rule that is set, named as its field,
+// and the fields the checks read. kind is empty unless the rule sets exactly
+// one kind.
+func egressRuleFields(rule *ateapipb.EgressRule) (kind string, hostnames []string, ports *ateapipb.Ports) {
 	http, https, passthrough := rule.GetHttp(), rule.GetHttps(), rule.GetTlsPassthrough()
 	switch {
 	case http != nil && https == nil && passthrough == nil:
-		return "http", http.GetHostnames(), http.GetEffects(), http.GetPorts()
+		return "http", http.GetHostnames(), http.GetPorts()
 	case https != nil && http == nil && passthrough == nil:
-		return "https", https.GetHostnames(), https.GetEffects(), https.GetPorts()
+		return "https", https.GetHostnames(), https.GetPorts()
 	case passthrough != nil && http == nil && https == nil:
-		return "tlsPassthrough", passthrough.GetHostnames(), nil, passthrough.GetPorts()
+		return "tls_passthrough", passthrough.GetHostnames(), passthrough.GetPorts()
 	}
-	return "", nil, nil, nil
+	return "", nil, nil
 }
 
 // deniedEgressHostname returns why a hostname is not allowed, or "" if it is.

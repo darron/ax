@@ -16,6 +16,7 @@ package server
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/ax/pkg/apis/v1alpha1"
@@ -27,6 +28,19 @@ func testActor(name string, state ateapipb.ActorState) *ateapipb.Actor {
 	return &ateapipb.Actor{
 		Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: name},
 		Status:   &ateapipb.ActorStatus{State: state},
+	}
+}
+
+// TestActorTaskStateMirrorsActorState checks that every Substrate ActorState
+// maps to the TaskState with the same name and number.
+func TestActorTaskStateMirrorsActorState(t *testing.T) {
+	for num, name := range ateapipb.ActorState_name {
+		actorState := ateapipb.ActorState(num)
+		got, _ := actorTaskState(actorState)
+		wantName := "TASK_STATE_" + strings.TrimPrefix(name, "ACTOR_STATE_")
+		if int32(got) != num || got.String() != wantName {
+			t.Errorf("actorTaskState(%v) = %v (%d), want %s (%d)", actorState, got, got, wantName, num)
+		}
 	}
 }
 
@@ -58,19 +72,16 @@ func TestSetActorStatus(t *testing.T) {
 		wantActor                  string
 		wantReady, wantReadyReason string
 	}{
-		{storedTask("running", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED, workspaceReady), testActor("running", ateapipb.ActorState_ACTOR_STATE_RUNNING), v1alpha1.TaskState_TASK_STATE_WORKING, "running", "True", v1alpha1.ReasonTaskRunning},
-		{storedTask("setting-up", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), testActor("setting-up", ateapipb.ActorState_ACTOR_STATE_RUNNING), v1alpha1.TaskState_TASK_STATE_WORKING, "setting-up", "False", v1alpha1.ReasonWorkspaceInitializing},
+		{storedTask("running", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED, workspaceReady), testActor("running", ateapipb.ActorState_ACTOR_STATE_RUNNING), v1alpha1.TaskState_TASK_STATE_RUNNING, "running", "True", v1alpha1.ReasonTaskRunning},
+		{storedTask("setting-up", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), testActor("setting-up", ateapipb.ActorState_ACTOR_STATE_RUNNING), v1alpha1.TaskState_TASK_STATE_RUNNING, "setting-up", "False", v1alpha1.ReasonWorkspaceInitializing},
 		{storedTask("suspended", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED, workspaceReady), testActor("suspended", ateapipb.ActorState_ACTOR_STATE_SUSPENDED), v1alpha1.TaskState_TASK_STATE_SUSPENDED, "suspended", "False", v1alpha1.ReasonSuspended},
-		{storedTask("crashed", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), crashed, v1alpha1.TaskState_TASK_STATE_FAILED, "crashed", "False", v1alpha1.ReasonFailed},
-		{storedTask("reverting", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), testActor("reverting", ateapipb.ActorState_ACTOR_STATE_REVERTING), v1alpha1.TaskState_TASK_STATE_QUEUED, "reverting", "False", v1alpha1.ReasonResuming},
+		{storedTask("crashed", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), crashed, v1alpha1.TaskState_TASK_STATE_CRASHED, "crashed", "False", v1alpha1.ReasonSandboxCrashed},
+		{storedTask("reverting", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), testActor("reverting", ateapipb.ActorState_ACTOR_STATE_REVERTING), v1alpha1.TaskState_TASK_STATE_REVERTING, "reverting", "False", v1alpha1.ReasonResuming},
 		{storedTask("suspending", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), testActor("suspending", ateapipb.ActorState_ACTOR_STATE_SUSPENDING), v1alpha1.TaskState_TASK_STATE_SUSPENDING, "suspending", "False", v1alpha1.ReasonSuspending},
-		{storedTask("deleting", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), testActor("deleting", ateapipb.ActorState_ACTOR_STATE_DELETING), v1alpha1.TaskState_TASK_STATE_UNSPECIFIED, "deleting", "False", v1alpha1.ReasonTerminating},
+		{storedTask("deleting", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), testActor("deleting", ateapipb.ActorState_ACTOR_STATE_DELETING), v1alpha1.TaskState_TASK_STATE_DELETING, "deleting", "False", v1alpha1.ReasonTerminating},
 		{storedTask("odd", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), testActor("odd", ateapipb.ActorState_ACTOR_STATE_UNSPECIFIED), v1alpha1.TaskState_TASK_STATE_UNSPECIFIED, "odd", "Unknown", v1alpha1.ReasonUnknown},
 		// The actor was removed outside AX.
-		{storedTask("gone", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), nil, v1alpha1.TaskState_TASK_STATE_FAILED, "", "False", v1alpha1.ReasonActorNotFound},
-		// States that describe AX's own work are kept, and so is their Ready reason.
-		{storedTask("failed", v1alpha1.TaskState_TASK_STATE_FAILED, &v1alpha1.Condition{Type: "Ready", Status: "False", Reason: v1alpha1.ReasonActorResumeFailed}), testActor("failed", ateapipb.ActorState_ACTOR_STATE_SUSPENDED), v1alpha1.TaskState_TASK_STATE_FAILED, "failed", "False", v1alpha1.ReasonActorResumeFailed},
-		{storedTask("not-yet", v1alpha1.TaskState_TASK_STATE_QUEUED), nil, v1alpha1.TaskState_TASK_STATE_QUEUED, "", "", ""},
+		{storedTask("gone", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED), nil, v1alpha1.TaskState_TASK_STATE_UNSPECIFIED, "", "False", v1alpha1.ReasonActorNotFound},
 	}
 	for _, tt := range tests {
 		t.Run(tt.task.GetMetadata().GetName(), func(t *testing.T) {
@@ -88,14 +99,12 @@ func TestSetActorStatus(t *testing.T) {
 		})
 	}
 
-	t.Run("crash message and status detail", func(t *testing.T) {
+	t.Run("crash message on ready condition", func(t *testing.T) {
 		task := storedTask("crashed", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED)
 		setActorStatus(task, crashed, nil)
-		if msg := readyCondition(task).GetMessage(); msg != "OOMKilled" {
-			t.Errorf("Ready message = %q, want the actor's crash message", msg)
-		}
-		if detail := task.GetStatus().GetStatusDetail(); detail.GetReason() != v1alpha1.TaskStatusReason_TASK_STATUS_REASON_SANDBOX_CRASHED || detail.GetDetail() != "OOMKilled" {
-			t.Errorf("StatusDetail = %v, want SANDBOX_CRASHED/OOMKilled", detail)
+		c := readyCondition(task)
+		if c.GetStatus() != "False" || c.GetReason() != v1alpha1.ReasonSandboxCrashed || c.GetMessage() != "OOMKilled" {
+			t.Errorf("Ready = %v, want False/%s with message OOMKilled", c, v1alpha1.ReasonSandboxCrashed)
 		}
 	})
 
@@ -110,7 +119,7 @@ func TestSetActorStatus(t *testing.T) {
 	})
 }
 
-func TestSetActorStatus_SubstrateErrorReportsUnknown(t *testing.T) {
+func TestSetActorStatus_SubstrateErrorLeavesStatusEmpty(t *testing.T) {
 	err := errors.New("denied")
 	task := storedTask("a", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED)
 	terminating := storedTask("b", v1alpha1.TaskState_TASK_STATE_UNSPECIFIED)
@@ -121,8 +130,8 @@ func TestSetActorStatus_SubstrateErrorReportsUnknown(t *testing.T) {
 	if got := task.GetStatus().GetState(); got != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED {
 		t.Errorf("state = %v, want UNSPECIFIED", got)
 	}
-	if c := readyCondition(task); c.GetStatus() != "Unknown" || c.GetReason() != v1alpha1.ReasonSubstrateUnavailable {
-		t.Errorf("Ready = %v, want Unknown/SubstrateUnavailable", c)
+	if c := readyCondition(task); c != nil {
+		t.Errorf("Ready = %v, want none", c)
 	}
 	if got := v1alpha1.FormatTaskState(terminating); got != v1alpha1.ReasonTerminating {
 		t.Errorf("FormatTaskState = %q, want %q", got, v1alpha1.ReasonTerminating)

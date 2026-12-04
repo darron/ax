@@ -28,7 +28,6 @@ on:
     - 'skills/**'
     - '.agents/**'
     - '.claude/**'
-    - '.gemini/**'
     - 'LICENSE'
     - '.github/CODEOWNERS'
     - '.github/rulesets/**'
@@ -48,6 +47,11 @@ on:
         required: false
         default: ''
         type: string
+      ax_version:
+        description: 'Published AX release tag to test via install.sh, e.g. v0.4.0 (default: latest release)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -59,10 +63,10 @@ jobs:
     timeout-minutes: 30
     steps:
     - name: Checkout AX
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Go
-      uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: go.mod
 
@@ -91,3 +95,47 @@ jobs:
         kubectl get pods -A -o wide || true
         kubectl -n ax-system logs deployment/ax-server --tail=200 || true
         kubectl -n ate-system logs deployment/ate-api-server --all-containers --tail=200 || true
+
+  # The only job that runs `ax local start`: the E2E job above installs AX
+  # with Substrate's own tools. It builds the AX images into a registry on
+  # localhost, as docs/local_installer.md describes, starts a local cluster
+  # from them, and runs a task. The Substrate it installs is the one embedded
+  # in ax, so substrate_ref does not apply.
+  local-install:
+    name: Local install (ax local start)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - name: Checkout AX
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+
+    # The script prints the state of the cluster when it fails.
+    - name: Run the local install smoke test
+      run: make test-local-install
+
+  # Nightly and manual check of install.sh, ax local start, ax install, and
+  # examples/simple.yaml against published GitHub release assets and GHCR images.
+  release-install:
+    name: Release install
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - name: Checkout AX
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Verify published release install
+      env:
+        GH_TOKEN: ${{ github.token }}
+        INPUT_VERSION: ${{ inputs.ax_version }}
+      run: |
+        tag="${INPUT_VERSION}"
+        if [[ -z "${tag}" ]]; then
+          tag="$(gh release list --repo google/ax --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')"
+        fi
+        AX_VERSION="${tag}" ./hack/test-local-install.sh

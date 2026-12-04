@@ -20,9 +20,7 @@ import (
 	"time"
 
 	"github.com/google/ax/pkg/apis/v1alpha1"
-	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
@@ -56,12 +54,6 @@ func fullTask() *v1alpha1.Task {
 			Workspace: &v1alpha1.WorkspaceRef{Name: "ws", Path: "/workspace"},
 			Debug:     true,
 			Goal:      &v1alpha1.Goal{Text: "Run verification suite"},
-			Retry: &v1alpha1.RetryConfig{
-				MaxRetries:        2,
-				InitialBackoff:    durationpb.New(30 * time.Second),
-				MaxBackoff:        durationpb.New(5 * time.Minute),
-				BackoffMultiplier: 2.0,
-			},
 			Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
 			SessionId: "sess-123",
 		},
@@ -75,25 +67,12 @@ func fullTask() *v1alpha1.Task {
 				Message:    "ok",
 				UpdateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 5, 0, 0, time.UTC)),
 			}},
-			State: v1alpha1.TaskState_TASK_STATE_WORKING,
-			StatusDetail: &v1alpha1.TaskStatusDetail{
-				Reason: v1alpha1.TaskStatusReason_TASK_STATUS_REASON_SANDBOX_CRASHED,
-				Detail: "OOMKilled",
-			},
-			Outcome: &v1alpha1.TaskOutcome{
-				Result:   v1alpha1.TaskResult_TASK_RESULT_SUCCEEDED,
-				Status:   &rpcstatus.Status{Code: 0, Message: "done"},
-				ExitCode: 0,
-				Output:   "all checks passed",
-			},
-			Attempt: 1,
+			State: v1alpha1.TaskState_TASK_STATE_RUNNING,
 			AteTemplate: &v1alpha1.ObjectRef{
 				Name:     "ax-3f9c1a2b5d7e9f01",
 				Atespace: "shared",
 			},
-			Generation:      3,
-			ResolvedArgv:    []string{"sh", "-c", "true"},
-			PreviousFailure: "exit status 1",
+			ResolvedArgv: []string{"sh", "-c", "true"},
 		},
 	}
 }
@@ -123,16 +102,10 @@ func TestTask_YAMLFieldNames(t *testing.T) {
 		"updateTime: 2026-09-19T12:01:00Z",
 		"deleteTime: 2026-09-19T12:10:00Z",
 		"sessionId: sess-123",
-		"initialBackoff: 30s",
-		"maxBackoff: 300s",
-		"backoffMultiplier: 2",
-		"state: TASK_STATE_WORKING",
-		"reason: TASK_STATUS_REASON_SANDBOX_CRASHED",
-		"result: TASK_RESULT_SUCCEEDED",
+		"state: TASK_STATE_RUNNING",
 		"actorUid: actor-uid-1",
 		"ateTemplate:",
 		"resolvedArgv:",
-		"previousFailure: exit status 1",
 	} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("yaml missing %s:\n%s", want, out)
@@ -155,6 +128,8 @@ func TestTask_RejectsRemovedAndDeferredFields(t *testing.T) {
 		{name: "status_phase_removed", src: "kind: Task\nstatus:\n  phase: Running\n", wantErr: "phase"},
 		{name: "status_id_removed", src: "kind: Task\nstatus:\n  id: t-1\n", wantErr: "id"},
 		{name: "status_worker_ip_removed", src: "kind: Task\nstatus:\n  workerIP: 10.0.0.1\n", wantErr: "workerIP"},
+		{name: "status_status_detail_removed", src: "kind: Task\nstatus:\n  statusDetail:\n    detail: OOMKilled\n", wantErr: "statusDetail"},
+		{name: "status_outcome_removed", src: "kind: Task\nstatus:\n  outcome:\n    exitCode: 0\n", wantErr: "outcome"},
 		{name: "status_parent_tag_deferred", src: "kind: Task\nstatus:\n  parentTag: tag-1\n", wantErr: "parentTag"},
 		{name: "status_init_start_time_deferred", src: "kind: Task\nstatus:\n  initStartTime: 2026-09-19T12:00:00Z\n", wantErr: "initStartTime"},
 		{name: "status_current_start_time_deferred", src: "kind: Task\nstatus:\n  currentStartTime: 2026-09-19T12:00:00Z\n", wantErr: "currentStartTime"},

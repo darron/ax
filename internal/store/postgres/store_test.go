@@ -15,18 +15,15 @@
 package postgres
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/pkg/apis/v1alpha1"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // testURL returns the database URL from $AX_TEST_POSTGRES_URL, skipping the
@@ -76,9 +73,24 @@ func TestCreateSchemaConcurrent(t *testing.T) {
 	}
 }
 
+func TestDeleteModel(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := context.Background()
+	if err := s.SaveModel(ctx, &v1alpha1.Model{Metadata: &v1alpha1.ObjectMeta{Name: "m"}}); err != nil {
+		t.Fatalf("SaveModel: %v", err)
+	}
+	if err := s.DeleteModel(ctx, "default", "m"); err != nil {
+		t.Fatalf("DeleteModel: %v", err)
+	}
+	if err := s.DeleteModel(ctx, "default", "m"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DeleteModel(missing) = %v, want ErrNotFound", err)
+	}
+}
+
 // TestListNewestFirst checks that lists are ordered by most recent save, as
-// they were with Redis: re-saving a resource moves it to the front, and a
-// status update does not.
+// they were with Redis: re-saving a workspace, gateway, or model moves it to
+// the front. Tasks are immutable, so re-saving one (to set or clear
+// delete_time) keeps its position, as does a status update.
 func TestListNewestFirst(t *testing.T) {
 	s := openTest(t, Options{})
 	ctx := context.Background()
@@ -94,18 +106,8 @@ func TestListNewestFirst(t *testing.T) {
 	save("a", "a3")
 	save("b", "b1")
 	save("a", "a1")
-	if err := s.UpdateTaskStatus(ctx, "a", "a2", &v1alpha1.TaskStatus{State: v1alpha1.TaskState_TASK_STATE_FAILED}); err != nil {
+	if err := s.UpdateTaskStatus(ctx, "a", "a2", &v1alpha1.TaskStatus{State: v1alpha1.TaskState_TASK_STATE_SUSPENDED}); err != nil {
 		t.Fatalf("UpdateTaskStatus: %v", err)
-	}
-	dt := timestamppb.Now()
-	if err := s.SetTaskDeleteTime(ctx, "a", "a2", dt); err != nil {
-		t.Fatalf("SetTaskDeleteTime: %v", err)
-	}
-	if a2, err := s.GetTask(ctx, "a", "a2"); err != nil || a2.GetMetadata().GetDeleteTime() == nil {
-		t.Fatalf("GetTask(a/a2) delete_time = %v, err = %v; want non-nil", a2.GetMetadata().GetDeleteTime(), err)
-	}
-	if err := s.SetTaskDeleteTime(ctx, "a", "a2", nil); err != nil {
-		t.Fatalf("SetTaskDeleteTime(nil): %v", err)
 	}
 
 	check := func(atespace string, limit, offset int64, want ...string) {
@@ -122,10 +124,10 @@ func TestListNewestFirst(t *testing.T) {
 			t.Errorf("ListTasks(%q, %d, %d) = %v, want %v", atespace, limit, offset, got, want)
 		}
 	}
-	check("a", 10, 0, "a/a1", "a/a3", "a/a2")
-	check("*", 10, 0, "a/a1", "b/b1", "a/a3", "a/a2")
-	check("*", 2, 2, "a/a3", "a/a2")
-	check("a", 1, 1, "a/a3")
+	check("a", 10, 0, "a/a3", "a/a2", "a/a1")
+	check("*", 10, 0, "b/b1", "a/a3", "a/a2", "a/a1")
+	check("*", 2, 2, "a/a2", "a/a1")
+	check("a", 1, 1, "a/a2")
 
 	for _, w := range []string{"w1", "w2"} {
 		if err := s.SaveWorkspace(ctx, &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: w}}); err != nil {
@@ -137,6 +139,12 @@ func TestListNewestFirst(t *testing.T) {
 	}
 	if page, err := s.ListWorkspaces(ctx, "*", 1, 1); err != nil || len(page) != 1 || page[0].GetMetadata().GetName() != "w1" {
 		t.Errorf("ListWorkspaces(limit=1, offset=1) = %v, %v; want [w1]", page, err)
+	}
+	if err := s.SaveWorkspace(ctx, &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "w1"}}); err != nil {
+		t.Fatalf("SaveWorkspace: %v", err)
+	}
+	if list, err := s.ListWorkspaces(ctx, "*", 50, 0); err != nil || len(list) != 2 || list[0].GetMetadata().GetName() != "w1" {
+		t.Errorf("ListWorkspaces after re-saving w1 = %v, %v; want w1 first", list, err)
 	}
 	for _, g := range []string{"g1", "g2"} {
 		if err := s.SaveGateway(ctx, &v1alpha1.Gateway{Metadata: &v1alpha1.ObjectMeta{Name: g}}); err != nil {
@@ -368,193 +376,20 @@ func TestSchemaUpgradesLegacySingleColumnLocksPK(t *testing.T) {
 	defer u2()
 }
 
-func TestTaskApplier(t *testing.T) {
+func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {
 	s := openTest(t, Options{})
 	ctx := t.Context()
-	key := store.TaskKey{Name: "t-apply"} // empty Atespace normalizes to "default"
 
-	if _, err := s.GetTaskRow(ctx, key); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("GetTaskRow(missing) = %v, want ErrNotFound", err)
-	}
-	if got, err := s.Apply(ctx, key, func(current *store.TaskRow, _ time.Time) (*store.TaskRow, error) {
-		if current != nil {
-			t.Fatalf("expected nil current on missing row, got %+v", current)
-		}
-		return nil, nil
-	}); err != nil || got != nil {
-		t.Fatalf("Apply(missing -> nil) = (%v, %v), want (nil, nil)", got, err)
-	}
-
-	// Concurrent insert race: one winner inserts at Generation 1; contenders
-	// retry against the winner's row and return errExists.
-	errExists := errors.New("already exists")
-	const racers = 8
-	var wg sync.WaitGroup
-	errs := make(chan error, racers)
-	for range racers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := s.Apply(ctx, key, func(current *store.TaskRow, _ time.Time) (*store.TaskRow, error) {
-				if current != nil {
-					return nil, errExists
-				}
-				return &store.TaskRow{
-					Task: &v1alpha1.Task{
-						Spec: &v1alpha1.TaskSpec{SessionId: "sess-1"},
-						Status: &v1alpha1.TaskStatus{
-							State:    v1alpha1.TaskState_TASK_STATE_WORKING,
-							Actor:    "live-actor",
-							ActorUid: "live-uid",
-							Conditions: []*v1alpha1.Condition{
-								{Type: v1alpha1.ConditionReady, Status: "True"},
-								{Type: v1alpha1.ConditionWorkspaceReady, Status: "True"},
-							},
-						},
-					},
-					ActorUID:        "actor-uid-1",
-					Runnable:        true,
-					RunnerTokenHash: []byte{1, 2, 3},
-					ClaimNonce:      "nonce-1",
-				}, nil
-			})
-			errs <- err
-		}()
-	}
-	wg.Wait()
-	close(errs)
-
-	var wins, conflicts int
-	for err := range errs {
-		switch {
-		case err == nil:
-			wins++
-		case errors.Is(err, errExists):
-			conflicts++
-		default:
-			t.Fatalf("unexpected concurrent Apply error: %v", err)
-		}
-	}
-	if wins != 1 || conflicts != racers-1 {
-		t.Fatalf("concurrent insert wins=%d conflicts=%d, want 1 and %d", wins, conflicts, racers-1)
-	}
-
-	// Insert a newer task so we can verify Apply updates preserve saved_at ordering.
-	if _, err := s.Apply(ctx, store.TaskKey{Name: "t-newer"}, func(*store.TaskRow, time.Time) (*store.TaskRow, error) {
-		return &store.TaskRow{Task: &v1alpha1.Task{}}, nil
-	}); err != nil {
-		t.Fatalf("Apply(t-newer): %v", err)
-	}
-
-	// Returning current after mutating it in place leaves storage unchanged.
-	noopRow, err := s.Apply(ctx, key, func(current *store.TaskRow, _ time.Time) (*store.TaskRow, error) {
-		current.ActorUID = "mutated-in-place"
-		return current, nil
-	})
-	if err != nil || noopRow.ActorUID != "actor-uid-1" || noopRow.Generation != 1 {
-		t.Fatalf("Apply(return current) = (%+v, %v), want ActorUID=actor-uid-1 Gen=1", noopRow, err)
-	}
-
-	// Update advances Generation to 2 without moving t-apply ahead of t-newer in ListTasks.
-	updated, err := s.Apply(ctx, key, func(current *store.TaskRow, _ time.Time) (*store.TaskRow, error) {
-		next := current.Clone()
-		runID := next.NextRunID()
-		next.Runnable = false
-		next.RunnerTokenConfirmed = true
-		next.ClaimNonce = ""
-		next.LastAckedRunnerSeq = 3
-		next.Task.Status.State = v1alpha1.TaskState_TASK_STATE_COMPLETED
-		next.Task.Status.Outcome = &v1alpha1.TaskOutcome{
-			Result: v1alpha1.TaskResult_TASK_RESULT_SUCCEEDED,
-			Output: "done " + runID,
-		}
-		return next, nil
-	})
-	if err != nil {
-		t.Fatalf("Apply(update): %v", err)
-	}
-	if updated.Generation != 2 || updated.Task.GetStatus().GetGeneration() != 2 ||
-		updated.RunSeq != 1 || !updated.RunnerTokenConfirmed || updated.LastAckedRunnerSeq != 3 ||
-		!bytes.Equal(updated.RunnerTokenHash, []byte{1, 2, 3}) ||
-		updated.Task.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_COMPLETED ||
-		updated.Task.GetStatus().GetOutcome().GetOutput() != "done r-1" {
-		t.Fatalf("updated row = %+v, status = %+v", updated, updated.Task.GetStatus())
-	}
-
-	listed, err := s.ListTasks(ctx, "default", 10, 0)
-	if err != nil || len(listed) != 2 || listed[0].GetMetadata().GetName() != "t-newer" || listed[1].GetMetadata().GetName() != "t-apply" {
-		t.Fatalf("ListTasks = %v, %v; want [t-newer, t-apply]", listed, err)
-	}
-
-	// DeleteTaskRow removes the row; Clone() of DeleteTaskRow does not.
-	if _, err := s.Apply(ctx, key, func(*store.TaskRow, time.Time) (*store.TaskRow, error) {
-		return store.DeleteTaskRow.Clone(), nil
-	}); err == nil {
-		t.Fatal("expected error when returning DeleteTaskRow.Clone()")
-	}
-	deleted, err := s.Apply(ctx, key, func(*store.TaskRow, time.Time) (*store.TaskRow, error) {
-		return store.DeleteTaskRow, nil
-	})
-	if err != nil || deleted != nil {
-		t.Fatalf("Apply(DeleteTaskRow) = (%v, %v), want (nil, nil)", deleted, err)
-	}
-	if _, err := s.GetTaskRow(ctx, key); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("GetTaskRow after delete = %v, want ErrNotFound", err)
-	}
-}
-
-func TestTaskApplierLegacyWriteThenApply(t *testing.T) {
-	s := openTest(t, Options{})
-	ctx := t.Context()
-	key := store.TaskKey{Name: "t-legacy-apply"}
-
-	// Legacy SaveTask + UpdateTaskStatus bump Status.Generation in JSON without
-	// updating the generation column (which defaults to 1).
 	if err := s.SaveTask(ctx, &v1alpha1.Task{
-		Metadata: &v1alpha1.ObjectMeta{Name: key.Name},
-		Spec:     &v1alpha1.TaskSpec{SessionId: "sess-legacy"},
-		Status:   &v1alpha1.TaskStatus{Generation: 1},
+		Metadata: &v1alpha1.ObjectMeta{Name: "t-unspec", Atespace: "default"},
 	}); err != nil {
 		t.Fatalf("SaveTask: %v", err)
 	}
-	if err := s.UpdateTaskStatus(ctx, "", key.Name, &v1alpha1.TaskStatus{
-		State:      v1alpha1.TaskState_TASK_STATE_WORKING,
-		Generation: 3,
-	}); err != nil {
-		t.Fatalf("UpdateTaskStatus: %v", err)
-	}
-
-	got, err := s.GetTaskRow(ctx, key)
+	got, err := s.GetTask(ctx, "default", "t-unspec")
 	if err != nil {
-		t.Fatalf("GetTaskRow: %v", err)
+		t.Fatalf("GetTask: %v", err)
 	}
-	if got.Generation != 3 || got.Task.GetStatus().GetGeneration() != 3 {
-		t.Fatalf("GetTaskRow generation = (%d, %d), want (3, 3)", got.Generation, got.Task.GetStatus().GetGeneration())
-	}
-
-	applied, err := s.Apply(ctx, key, func(current *store.TaskRow, _ time.Time) (*store.TaskRow, error) {
-		if current == nil {
-			t.Fatal("expected non-nil current row")
-		}
-		if current.Generation != 3 || current.Task.GetStatus().GetGeneration() != 3 {
-			t.Fatalf("Apply current generation = (%d, %d), want (3, 3)", current.Generation, current.Task.GetStatus().GetGeneration())
-		}
-		next := current.Clone()
-		next.Runnable = true
-		return next, nil
-	})
-	if err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	if applied.Generation != 4 || applied.Task.GetStatus().GetGeneration() != 4 {
-		t.Fatalf("Apply returned generation = (%d, %d), want (4, 4)", applied.Generation, applied.Task.GetStatus().GetGeneration())
-	}
-
-	reloaded, err := s.GetTaskRow(ctx, key)
-	if err != nil {
-		t.Fatalf("GetTaskRow after Apply: %v", err)
-	}
-	if reloaded.Generation != 4 || reloaded.Task.GetStatus().GetGeneration() != 4 || !reloaded.Runnable {
-		t.Fatalf("reloaded row = (%+v, status=%+v), want Gen=4 Runnable=true", reloaded, reloaded.Task.GetStatus())
+	if got.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED {
+		t.Fatalf("stored state = %v, want UNSPECIFIED", got.GetStatus().GetState())
 	}
 }
